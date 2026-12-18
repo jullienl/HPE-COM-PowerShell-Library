@@ -53,7 +53,7 @@
     
     8. Server Onboarding
        - Generates activation keys for each server
-       - Connects iLO interfaces to Compute Ops Management
+       - Connects iLO interfaces to Compute Ops Management in parallel ($OnboardingThrottleLimit)
        - Monitors onboarding progress and validates success
     
     9. Device Configuration
@@ -123,8 +123,8 @@
     re-authentication, particularly valuable in automated testing and CI/CD pipelines.
     
     Author: HPE
-    Version: 1.7
-    Last Updated: November 2026
+    Version: 1.8
+    Last Updated: December 2026
 
 .PARAMETER OnlyProvision
     When specified, runs only the provisioning workflow (Steps 1-13) without executing the cleanup 
@@ -157,6 +157,23 @@
     - Strongly recommended for -OnlyCleanup (to specify which workspace to delete)
     
     Example: "Production-Workspace-1234"
+
+.PARAMETER ServersCsvPath
+    Specifies the path to a CSV file listing the servers to onboard. When provided, this overrides
+    both $ServersCsvFile and the $Servers list defined in the configuration section.
+
+    Required columns : iLOIP, iLOUsername
+    Optional columns : iLOPassword, Model, SerialNumber, Description (Model and SerialNumber are
+                       only used for display in the onboarding report)
+
+    Servers without an iLOPassword value use a shared iLO password that the script prompts for
+    once at startup. Omitting the iLOPassword column is recommended to avoid storing passwords in
+    clear text.
+
+    Example CSV content:
+        iLOIP,iLOUsername,Model,SerialNumber
+        192.168.1.100,Administrator,DL360 Gen11,XXXXXXXXXX
+        192.168.1.101,Administrator,DL360 Gen11,XXXXXXXXXX
 
 .EXAMPLE
     .\COM-Zero-Touch-Automation.ps1
@@ -225,16 +242,18 @@
     STEP 8: Server Onboarding (3 servers)
     ================================================================================
     ✓ Activation key generated: 8FB6KAS7Z
-    ℹ Onboarding server: 192.168.1.100 (DL145 Gen11)...
-    ℹ Connecting iLO 192.168.1.100 to Compute Ops Management...
-    ✓ iLO 192.168.1.100 connected to Compute Ops Management
-    ℹ Onboarding server: 192.168.1.101 (DL145 Gen11)...
-    ℹ Connecting iLO 192.168.1.101 to Compute Ops Management...
-    ✓ iLO 192.168.1.101 connected to Compute Ops Management
-    ℹ Onboarding server: 192.168.1.102 (DL145 Gen11)...
-    ℹ Connecting iLO 192.168.1.102 to Compute Ops Management...
-    ✓ iLO 192.168.1.102 connected to Compute Ops Management    
-    ℹ 3 of 3 iLO(s) successfully initiated connection to COM
+    ℹ Connecting 3 iLO(s) to Compute Ops Management in parallel (up to 3 at a time)...
+    ✓ [1/3] iLO 192.168.1.101 (DL145 Gen11) connected to Compute Ops Management in 02:41
+    ✓ [2/3] iLO 192.168.1.100 (DL145 Gen11) connected to Compute Ops Management in 02:58
+    ✓ [3/3] iLO 192.168.1.102 (DL145 Gen11) connected to Compute Ops Management in 03:12
+
+      iLO IP          Model         Serial       Result      Attempts   Duration
+      -------------   -----------   ----------   ---------   --------   --------
+      192.168.1.100   DL145 Gen11   xxxxxxxxxx   Connected   1          02:58
+      192.168.1.101   DL145 Gen11   xxxxxxxxxx   Connected   1          02:41
+      192.168.1.102   DL145 Gen11   xxxxxxxxxx   Connected   1          03:12
+
+    ℹ 3 of 3 iLO(s) successfully initiated connection to COM in 00:03:14 (parallel)
     ℹ Waiting for all 3 server(s) to appear as connected in COM (timeout: 7 min)...
     ✓ iLO 192.168.1.100 is now connected in COM (1/3)
     ✓ iLO 192.168.1.101 is now connected in COM (2/3)                                                                     
@@ -312,17 +331,17 @@
     ℹ Found 3 device(s) in workspace                                                                                        
     ℹ Removing device assignments from service...
     ✓ Device(s) removed from service                                                                                        
-    ℹ Disconnecting iLO(s) from Compute Ops Management...
-    ℹ iLO 192.168.1.100 is already disconnected from COM (likely unregistered by the service removal step)
-    ℹ iLO 192.168.1.101 is already disconnected from COM (likely unregistered by the service removal step)
-    ℹ iLO 192.168.1.102 is already disconnected from COM (likely unregistered by the service removal step)
+    ℹ Disconnecting 3 iLO(s) from Compute Ops Management in parallel (up to 3 at a time)...
+    ✓ [1/3] iLO 192.168.1.101 disconnected from COM (was: Connected)
+    ✓ [2/3] iLO 192.168.1.100 disconnected from COM (was: Connected)
+    ✓ [3/3] iLO 192.168.1.102 disconnected from COM (was: Connected)
     ℹ Removing Compute Ops Management service...
     ✓ Compute Ops Management service removed from region 'us-west'                                                          
     ℹ Waiting for service removal to propagate...
     ℹ Removing subscription(s)...
     ✓ Subscription(s) removed                                                                                               
     ℹ Removing additional user...
-    ✓ Additional user(s) removed: lionel.jullien@hpe.com                                                                    
+    ✓ Additional user(s) removed: operations@company.com                                                                    
     ℹ No parking lot workspace configured. Permanently removing 3 device(s) from workspace...
     ✓ Device 'xxxxxxxxxx' permanently removed from workspace                                                                
     ✓ Device 'xxxxxxxxxx' permanently removed from workspace                                                                
@@ -380,7 +399,41 @@
     instead of the randomly generated default. Useful when you want a predictable workspace name for 
     easier identification or later cleanup.
 
+.EXAMPLE
+    .\COM-Zero-Touch-Automation.ps1 -ServersCsvPath .\COM-Zero-Touch-Automation-Servers.csv
+
+    Runs the complete workflow and onboards the servers listed in the CSV file instead of the
+    $Servers list defined in the configuration section. See -ServersCsvPath for the CSV format.
+
 .WHATSNEW
+    v1.8 - December 2026
+     - Step 8 now onboards all iLOs to Compute Ops Management in parallel instead of one after the
+       other, greatly reducing onboarding time for multiple servers. Concurrency is controlled by
+       $OnboardingThrottleLimit in the Configuration section (default: 10).
+     - Improved Step 8 terminal reporting: a live progress display shows the current phase and
+       elapsed time of every server being onboarded, a result line is printed as soon as each
+       server finishes, and a color-coded summary table (result, attempts, duration) is displayed
+       once all servers are processed.
+     - Added support for loading the list of servers to onboard from a CSV file, either with the
+       new -ServersCsvPath parameter or the $ServersCsvFile variable in the Configuration section.
+       The CSV must contain the iLOIP and iLOUsername columns (iLOPassword, Model and SerialNumber
+       are optional). The file is validated at startup: missing columns, empty values and duplicate
+       iLO IPs are reported before any change is made. When no CSV is specified, the $Servers list
+       is used.
+     - The iLO password is now optional for each server. When a server has no iLOPassword, the
+       script prompts once at startup for a shared iLO password, so passwords no longer need to be
+       stored in clear text in the script or CSV file.
+     - The cleanup phase now disconnects the iLOs from Compute Ops Management in parallel (same
+       concurrency limit as onboarding), reporting each server as soon as it finishes. The iLOs are
+       found from the servers managed in the workspace, so no server list is needed for cleanup
+       (-OnlyCleanup works without -ServersCsvPath). iLOs that are not in the server list use the
+       'Administrator' account with the shared iLO password.
+     - The cleanup phase now always disables the COM connection on each iLO, including iLOs that
+       report 'Disabled by HPE Compute Ops Management' after the servers are removed from the service,
+       so no iLO is left half-connected. The HPEiLOCmdlets module is no longer required.
+     - Server onboarding and iLO disconnection now retry transient failures (network or TLS errors, busy
+       iLOs, errors raised after the iLO was connected) up to 3 times per server. Failures that a retry
+       cannot fix, such as invalid credentials or an unsupported iLO, are reported immediately.
     v1.7 - November 2026
      - Workspaces can now be created directly inside an organization. When $OrganizationName is set,
        Step 2 connects to the organization's management workspace and creates the new workspace with
@@ -501,7 +554,11 @@ param (
     [switch]$OnlyProvision,
     
     [Parameter(Mandatory = $false)]
-    [string]$WorkspaceName
+    [string]$WorkspaceName,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$ServersCsvPath
 )
 
 # ============================================================================
@@ -588,7 +645,19 @@ $SubscriptionKeys = @(
     "YOUR-SUBSCRIPTION-KEY-2-HERE"
 )
 
-# Server Configuration (3 servers for this example)
+# Servers to onboard - Option 1: CSV file (takes precedence over the $Servers list below)
+# Required columns: iLOIP, iLOUsername. Optional: iLOPassword, Model, SerialNumber, Description
+# Example:
+#   iLOIP,iLOUsername,Model,SerialNumber
+#   192.168.1.100,Administrator,DL360 Gen11,XXXXXXXXXX
+# Servers without an iLOPassword use a shared iLO password that the script prompts for once at startup,
+# which avoids storing passwords in clear text in the CSV file.
+# Note: -ServersCsvPath parameter takes precedence if specified
+$ServersCsvFile = if ($ServersCsvPath) { $ServersCsvPath } else { $null }
+# $ServersCsvFile = ".\COM-Zero-Touch-Automation-Servers.csv"  # Sample file provided with this script
+
+# Servers to onboard - Option 2: inline list (used when no CSV file is specified)
+# iLOPassword is optional: remove it to be prompted once for a shared iLO password instead
 $Servers = @(
     @{
         iLOIP       = "192.168.1.100"
@@ -612,6 +681,9 @@ $Servers = @(
         Description = "Production Web Server 3"
     }
 )
+
+# Maximum number of iLOs processed simultaneously (Step 8 onboarding and cleanup iLO disconnect)
+$OnboardingThrottleLimit = 10
 
 # Device Tags (Key-Value pairs)
 $DeviceTags = "Environment=Production, Application=WebServices, Tier=Frontend"
@@ -703,6 +775,98 @@ Clear-Host
 Write-SectionHeader "HPE COMPUTE OPS MANAGEMENT - ZERO TOUCH AUTOMATION"
 Write-Info "Started at: $($StartTime.ToString('g'))"
 Write-Info "Workspace: $($WorkspaceConfig.Name)"
+
+# Load the server list from CSV when one is specified
+if ($ServersCsvFile) {
+    if (-not (Test-Path -LiteralPath $ServersCsvFile -PathType Leaf)) {
+        Write-Failure "Servers CSV file '$ServersCsvFile' cannot be found."
+        exit 1
+    }
+
+    try {
+        $CsvRows = @(Import-Csv -LiteralPath $ServersCsvFile)
+    }
+    catch {
+        Write-Failure "Failed to read servers CSV file '$ServersCsvFile': $($_.Exception.Message)"
+        exit 1
+    }
+
+    if ($CsvRows.Count -eq 0) {
+        Write-Failure "Servers CSV file '$ServersCsvFile' does not contain any server."
+        exit 1
+    }
+
+    $CsvColumns = $CsvRows[0].PSObject.Properties.Name
+    $MissingColumns = @('iLOIP', 'iLOUsername' | Where-Object { $_ -notin $CsvColumns })
+    if ($MissingColumns) {
+        Write-Failure "Servers CSV file '$ServersCsvFile' is missing required column(s): $($MissingColumns -join ', '). Found: $($CsvColumns -join ', ')"
+        exit 1
+    }
+
+    $CsvErrors = [System.Collections.ArrayList]::new()
+    $Servers = @(
+        for ($i = 0; $i -lt $CsvRows.Count; $i++) {
+            $Row = $CsvRows[$i]
+            $LineNumber = $i + 2   # +1 for the header line, +1 for 1-based numbering
+            $Entry = [ordered]@{}
+            foreach ($Column in $CsvColumns) {
+                # Passwords are kept as-is: leading/trailing spaces may be part of them
+                $Entry[$Column] = if ($Column -eq 'iLOPassword') { "$($Row.$Column)" } else { "$($Row.$Column)".Trim() }
+            }
+
+            if (-not $Entry.iLOIP) { [void]$CsvErrors.Add("Line ${LineNumber}: iLOIP is empty"); continue }
+            if (-not $Entry.iLOUsername) { [void]$CsvErrors.Add("Line ${LineNumber}: iLOUsername is empty for iLO $($Entry.iLOIP)"); continue }
+
+            [pscustomobject]$Entry
+        }
+    )
+
+    $DuplicateIPs = @($Servers | Group-Object iLOIP | Where-Object Count -gt 1 | ForEach-Object Name)
+    foreach ($IP in $DuplicateIPs) { [void]$CsvErrors.Add("iLO $IP is listed more than once") }
+
+    if ($CsvErrors.Count -gt 0) {
+        Write-Failure "Servers CSV file '$ServersCsvFile' contains $($CsvErrors.Count) error(s):"
+        foreach ($CsvError in $CsvErrors) { Write-Host "    - $CsvError" -ForegroundColor Red }
+        exit 1
+    }
+
+    Write-Success "$($Servers.Count) server(s) loaded from '$ServersCsvFile'"
+}
+else {
+    $Servers = @($Servers | Where-Object { $_ })
+    if ($Servers.Count -gt 0) {
+        Write-Info "$($Servers.Count) server(s) loaded from the script configuration"
+    }
+}
+
+# The server list is only required for provisioning: cleanup finds the servers in the workspace itself
+if ($Servers.Count -eq 0 -and -not $OnlyCleanup) {
+    Write-Failure "No servers to onboard. Use -ServersCsvPath, set `$ServersCsvFile or define the `$Servers list in the configuration section."
+    exit 1
+}
+
+# Normalize optional display fields used by the onboarding report
+$Servers = @($Servers | Where-Object { $_ } | ForEach-Object {
+    $Server = [pscustomobject]$_
+    foreach ($Field in 'Model', 'SerialNumber') {
+        if (-not $Server.$Field) { $Server | Add-Member -NotePropertyName $Field -NotePropertyValue 'N/A' -Force }
+    }
+    $Server
+})
+
+# Shared iLO password for iLOs without their own iLOPassword value, resolved once on first use
+function Get-SharediLOPassword {
+    if (-not $script:SharediLOPassword) {
+        $script:SharediLOPassword = Read-Host -AsSecureString "Enter the iLO password to use for iLOs without an iLOPassword value"
+    }
+    $script:SharediLOPassword
+}
+
+# Resolve the iLO password of each server: its own iLOPassword value, or the shared password
+$iLOPasswords = @{}
+foreach ($Server in $Servers) {
+    $iLOPasswords[$Server.iLOIP] = if ($Server.iLOPassword) { ConvertTo-SecureString $Server.iLOPassword -AsPlainText -Force } else { Get-SharediLOPassword }
+}
 
 #EndRegion
 
@@ -1209,82 +1373,273 @@ if ($OnlyProvision -or -not $OnlyCleanup) {
         Write-Failure "No activation key available. Skipping server onboarding step."
     }
 
-    # --- Pass 1: Connect all iLOs to COM ---
-    foreach ($Server in $Servers) {
-        if (-not $ActivationKey) {
-            break
-        }
+    # --- Pass 1: Connect all iLOs to COM in parallel ---
+    # Each iLO is onboarded in its own thread job. The module and the current GreenLake session
+    # are loaded into every job, and per-server progress is shared through a synchronized hashtable.
+    $OnboardingResults = [System.Collections.ArrayList]::new()
 
-        Write-Info "Onboarding server: $($Server.iLOIP) ($($Server.Model))..."
-    
-        # Connect iLO to COM
-        try {
-            $iLOSecurePassword = ConvertTo-SecureString $Server.iLOPassword -AsPlainText -Force
-            $iLOCredential = New-Object System.Management.Automation.PSCredential ($Server.iLOUsername, $iLOSecurePassword)
-        
-            Write-Info "Connecting iLO $($Server.iLOIP) to Compute Ops Management..."
-        
-            # Onboarding can intermittently fail with 'ActivationKeyRequired' when a workspace/activation key
-            # was just created and the key-to-subscription assignment is still propagating across the COM backend.
-            # Retry a few times with a short delay before giving up on this server.
-            $MaxOnboardAttempts = 3
-            $OnboardRetryDelaySeconds = 30
-            $ConnectionTask = $null
+    if ($ActivationKey -and $Servers.Count -gt 0) {
 
-            for ($OnboardAttempt = 1; $OnboardAttempt -le $MaxOnboardAttempts; $OnboardAttempt++) {
+        $ThrottleLimit = [Math]::Max(1, [Math]::Min($OnboardingThrottleLimit, $Servers.Count))
+        $ModulePath = (Get-Module HPECOMCmdlets | Select-Object -First 1).Path
+        $SessionGlobals = @{}
+        Get-Variable -Scope Global | Where-Object Name -like 'HPE*' | ForEach-Object { $SessionGlobals[$_.Name] = $_.Value }
+        $ProgressState = [hashtable]::Synchronized(@{})
+        $OnboardingStart = Get-Date
 
-                $ConnectionTask = Connect-HPEGLDeviceComputeiLOtoCOM `
-                    -iLOCredential $iLOCredential `
-                    -IloIP $Server.iLOIP `
-                    -ActivationKeyfromCOM $ActivationKey `
-                    -SkipCertificateValidation `
-                    -RemoveExistingiLOProxySettings `
-                    -ConnectionMonitoringTimeoutSeconds 300 `
-                    -ResetiLOIfProxyErrorPersists
+        Write-Info "Connecting $($Servers.Count) iLO(s) to Compute Ops Management in parallel (up to $ThrottleLimit at a time)..."
+
+        $OnboardingJob = {
+            param($Server, $iLOPassword, $ActivationKey, $ModulePath, $SessionGlobals, $ProgressState)
+
+            $ErrorActionPreference = 'Stop'
+            $Started = Get-Date
+            $Result = [pscustomobject]@{
+                iLOIP        = $Server.iLOIP
+                Model        = $Server.Model
+                SerialNumber = $Server.SerialNumber
+                Status       = 'Failed'
+                Attempts     = 0
+                Duration     = [TimeSpan]::Zero
+                Details      = $null
+                Warnings     = @()
+            }
+
+            try {
+                $ProgressState[$Server.iLOIP] = @{ Phase = 'Loading HPECOMCmdlets module...'; Started = $Started }
+                Import-Module $ModulePath -WarningAction SilentlyContinue
+                foreach ($Name in $SessionGlobals.Keys) {
+                    Set-Variable -Name $Name -Value $SessionGlobals[$Name] -Scope Global
+                }
+
+                $iLOCredential = New-Object System.Management.Automation.PSCredential ($Server.iLOUsername, $iLOPassword)
+
+                # Any failure is retried, as onboarding is safe to repeat: an iLO that is already connected is reported
+                # as Complete. This covers transient network/TLS/iLO errors, errors raised after the iLO was connected,
+                # and 'ActivationKeyRequired' while a new activation key is still propagating across the COM backend.
+                # Failures that a retry cannot fix (credentials, certificates, unsupported iLO, etc.) are not retried.
+                $MaxOnboardAttempts = 3
+                $OnboardRetryDelaySeconds = 30
+                $PermanentFailurePattern = '401|403|Unauthorized|Forbidden|certificate|Only iLO 5|not supported|OneView|different Compute Ops Management'
+                $ConnectionTask = $null
+                $LastFailure = $null
+
+                for ($OnboardAttempt = 1; $OnboardAttempt -le $MaxOnboardAttempts; $OnboardAttempt++) {
+
+                    $Result.Attempts = $OnboardAttempt
+                    $ProgressState[$Server.iLOIP] = @{ Phase = "Connecting iLO to COM (attempt $OnboardAttempt/$MaxOnboardAttempts)..."; Started = $Started }
+
+                    $CmdletWarnings = $null
+                    $ConnectionTask = $null
+                    $FailureText = $null
+                    try {
+                        # 6>$null discards the cmdlet's console spinner, which would garble output from concurrent jobs
+                        $ConnectionTask = Connect-HPEGLDeviceComputeiLOtoCOM `
+                            -iLOCredential $iLOCredential `
+                            -IloIP $Server.iLOIP `
+                            -ActivationKeyfromCOM $ActivationKey `
+                            -SkipCertificateValidation `
+                            -RemoveExistingiLOProxySettings `
+                            -ConnectionMonitoringTimeoutSeconds 300 `
+                            -ResetiLOIfProxyErrorPersists `
+                            -WarningVariable CmdletWarnings `
+                            -WarningAction SilentlyContinue 6>$null
+
+                        if ($ConnectionTask.Status -eq "Complete") {
+                            break
+                        }
+                        $LastFailure = if ($ConnectionTask) { "$($ConnectionTask.iLOConnectionStatus) - $(if ($ConnectionTask.iLOConnectionDetails) { $ConnectionTask.iLOConnectionDetails } else { $ConnectionTask.Details })" } else { 'No result returned by Connect-HPEGLDeviceComputeiLOtoCOM' }
+                        $FailureText = "$LastFailure $($ConnectionTask.Exception)"
+                    }
+                    catch {
+                        $LastFailure = if ($_.Exception.Message) { $_.Exception.Message } else { 'iLO connection to Compute Ops Management failed!' }
+                        $FailureText = $LastFailure
+                    }
+                    finally {
+                        if ($CmdletWarnings) { $Result.Warnings += $CmdletWarnings | ForEach-Object { "$_" } }
+                    }
+
+                    if ($OnboardAttempt -lt $MaxOnboardAttempts -and $FailureText -notmatch $PermanentFailurePattern) {
+                        $ShortFailure = if ($LastFailure.Length -gt 60) { $LastFailure.Substring(0, 60) + '...' } else { $LastFailure }
+                        $ProgressState[$Server.iLOIP] = @{ Phase = "Attempt $OnboardAttempt/$MaxOnboardAttempts failed ($ShortFailure), retrying in ${OnboardRetryDelaySeconds}s..."; Started = $Started }
+                        Start-Sleep -Seconds $OnboardRetryDelaySeconds
+                    }
+                    else {
+                        break
+                    }
+                }
+
+                # Prefer the serial number reported by the iLO: it identifies the server in COM
+                if ($ConnectionTask.SerialNumber) { $Result.SerialNumber = $ConnectionTask.SerialNumber }
 
                 if ($ConnectionTask.Status -eq "Complete") {
-                    break
-                }
-
-                # Only retry the transient activation-key error; other failures are returned immediately.
-                if ($ConnectionTask.iLOConnectionDetails -match "ActivationKey" -and $OnboardAttempt -lt $MaxOnboardAttempts) {
-                    Write-Info "iLO $($Server.iLOIP): activation key not yet ready (attempt $OnboardAttempt/$MaxOnboardAttempts). Retrying in ${OnboardRetryDelaySeconds}s..."
-                    Start-Sleep -Seconds $OnboardRetryDelaySeconds
+                    $Result.Status = 'Complete'
+                    $Result.Details = if ($ConnectionTask.iLOConnectionDetails) { $ConnectionTask.iLOConnectionDetails } else { 'iLO connected to Compute Ops Management' }
                 }
                 else {
-                    break
+                    $Result.Details = $LastFailure
                 }
             }
-        
-            if ($ConnectionTask.Status -eq "Complete") {
-                Write-Success "iLO $($Server.iLOIP) connected to Compute Ops Management"
-                $OnboardedServers += $Server.iLOIP
+            catch {
+                $Result.Details = if ($_.Exception.Message) { $_.Exception.Message } else { 'iLO connection to Compute Ops Management failed!' }
             }
-            else {
-                Write-Failure "iLO connection failed for $($Server.iLOIP): $($ConnectionTask.iLOConnectionStatus) - $($ConnectionTask.iLOConnectionDetails)"
+            finally {
+                $Result.Duration = (Get-Date) - $Started
+                $ProgressState[$Server.iLOIP] = @{ Phase = 'Done'; Started = $Started }
+            }
+
+            $Result
+        }
+
+        $Jobs = foreach ($Server in $Servers) {
+            $ProgressState[$Server.iLOIP] = @{ Phase = 'Queued'; Started = $null }
+
+            # Each job needs its own copy of the GreenLake session: its web session object is not thread-safe,
+            # and concurrent requests through a shared one fail with "An item with the same key has already been added".
+            $JobGlobals = $SessionGlobals.Clone()
+            $SessionCopy = $Global:HPEGreenLakeSession.Clone()
+            if ($SessionCopy) { $JobGlobals['HPEGreenLakeSession'] = $SessionCopy }
+
+            Start-ThreadJob -Name "Onboard-$($Server.iLOIP)" -ThrottleLimit $ThrottleLimit -ScriptBlock $OnboardingJob `
+                -ArgumentList $Server, $iLOPasswords[$Server.iLOIP], $ActivationKey, $ModulePath, $JobGlobals, $ProgressState
+        }
+
+        $ProgressActivity = "Onboarding $($Jobs.Count) iLO(s) to Compute Ops Management"
+        $ReportedJobs = [System.Collections.Generic.HashSet[int]]::new()
+
+        try {
+            while ($ReportedJobs.Count -lt $Jobs.Count) {
+
+                for ($i = 0; $i -lt $Jobs.Count; $i++) {
+                    $Job = $Jobs[$i]
+                    $Server = $Servers[$i]
+
+                    if ($Job.State -in 'Completed', 'Failed', 'Stopped' -and -not $ReportedJobs.Contains($i)) {
+
+                        [void]$ReportedJobs.Add($i)
+                        Write-Progress -Id ($i + 1) -ParentId 0 -Activity "iLO $($Server.iLOIP)" -Completed
+
+                        $JobResult = Receive-Job -Job $Job -ErrorAction SilentlyContinue 3>$null 6>$null | Select-Object -Last 1
+                        if (-not $JobResult) {
+                            $Reason = $Job.ChildJobs[0].JobStateInfo.Reason
+                            $JobResult = [pscustomobject]@{
+                                iLOIP        = $Server.iLOIP
+                                Model        = $Server.Model
+                                SerialNumber = $Server.SerialNumber
+                                Status       = 'Failed'
+                                Attempts     = 0
+                                Duration     = (Get-Date) - $OnboardingStart
+                                Details      = if ($Reason) { $Reason.Message } else { "Onboarding job ended in state '$($Job.State)' without returning a result" }
+                                Warnings     = @()
+                            }
+                        }
+                        [void]$OnboardingResults.Add($JobResult)
+
+                        $Counter = "[{0}/{1}]" -f $ReportedJobs.Count, $Jobs.Count
+                        $DurationText = $JobResult.Duration.ToString('mm\:ss')
+                        if ($JobResult.Status -eq 'Complete') {
+                            Write-Success "$Counter iLO $($JobResult.iLOIP) ($($JobResult.Model)) connected to Compute Ops Management in $DurationText"
+                        }
+                        else {
+                            Write-Failure "$Counter iLO $($JobResult.iLOIP) ($($JobResult.Model)) failed after ${DurationText}: $($JobResult.Details)"
+                        }
+                    }
+                    elseif (-not $ReportedJobs.Contains($i)) {
+                        $State = $ProgressState[$Server.iLOIP]
+                        if ($State.Started) {
+                            $Elapsed = ((Get-Date) - $State.Started).ToString('mm\:ss')
+                            Write-Progress -Id ($i + 1) -ParentId 0 -Activity "iLO $($Server.iLOIP) ($($Server.Model))" -Status "[$Elapsed] $($State.Phase)"
+                        }
+                    }
+                }
+
+                $Done = $ReportedJobs.Count
+                $Running = @($Servers | Where-Object { $ProgressState[$_.iLOIP].Started -and $ProgressState[$_.iLOIP].Phase -ne 'Done' }).Count
+                $Queued = $Jobs.Count - $Done - $Running
+                $TotalElapsed = ((Get-Date) - $OnboardingStart).ToString('mm\:ss')
+                Write-Progress -Id 0 -Activity $ProgressActivity `
+                    -Status "$Done of $($Jobs.Count) completed — $Running running, $Queued queued — elapsed $TotalElapsed" `
+                    -PercentComplete ([Math]::Round(($Done / $Jobs.Count) * 100))
+
+                if ($ReportedJobs.Count -lt $Jobs.Count) {
+                    Start-Sleep -Seconds 1
+                }
             }
         }
-        catch {
-            Write-Failure "Failed to connect iLO $($Server.iLOIP) to COM: $($_.Exception.Message)"
+        finally {
+            # Also runs on Ctrl+C so no background onboarding job is left behind
+            Write-Progress -Id 0 -Activity $ProgressActivity -Completed
+            $Jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+        }
+
+        # Onboarding summary table (in the original server order)
+        $SummaryRows = @(foreach ($Server in $Servers) {
+            $Row = $OnboardingResults | Where-Object iLOIP -eq $Server.iLOIP | Select-Object -First 1
+            [pscustomobject][ordered]@{
+                'iLO IP'   = $Row.iLOIP
+                'Model'    = $Row.Model
+                'Serial'   = $Row.SerialNumber
+                'Result'   = if ($Row.Status -eq 'Complete') { 'Connected' } else { 'Failed' }
+                'Attempts' = $Row.Attempts
+                'Duration' = $Row.Duration.ToString('mm\:ss')
+            }
+        })
+        $Headers = $SummaryRows[0].PSObject.Properties.Name
+        $Widths = @{}
+        foreach ($Header in $Headers) {
+            $Widths[$Header] = (@($Header.Length) + @($SummaryRows | ForEach-Object { "$($_.$Header)".Length }) | Measure-Object -Maximum).Maximum
+        }
+
+        Write-Host ""
+        Write-Host ('  ' + (($Headers | ForEach-Object { $_.PadRight($Widths[$_]) }) -join '   '))
+        Write-Host ('  ' + (($Headers | ForEach-Object { '-' * $Widths[$_] }) -join '   '))
+        foreach ($Row in $SummaryRows) {
+            $Color = if ($Row.Result -eq 'Connected') { 'Green' } else { 'Red' }
+            Write-Host ('  ' + (($Headers | ForEach-Object { "$($Row.$_)".PadRight($Widths[$_]) }) -join '   ')) -ForegroundColor $Color
+        }
+        Write-Host ""
+
+        foreach ($Result in $OnboardingResults | Where-Object { $_.Warnings }) {
+            foreach ($WarningText in $Result.Warnings) { Write-Info "iLO $($Result.iLOIP) warning: $WarningText" }
         }
     }
 
-    Write-Info "$($OnboardedServers.Count) of $($Servers.Count) iLO(s) successfully initiated connection to COM"
+    $ConnectediLOIPs = @($OnboardingResults | Where-Object Status -eq 'Complete' | ForEach-Object iLOIP)
+    $OnboardedServers = @($Servers.iLOIP | Where-Object { $_ -in $ConnectediLOIPs })
+    if ($OnboardingResults.Count -gt 0) {
+        Write-Info ("{0} of {1} iLO(s) successfully initiated connection to COM in {2} (parallel)" -f $OnboardedServers.Count, $Servers.Count, ((Get-Date) - $OnboardingStart).ToString('hh\:mm\:ss'))
+    }
+    else {
+        Write-Info "$($OnboardedServers.Count) of $($Servers.Count) iLO(s) successfully initiated connection to COM"
+    }
 
-    # --- Pass 2: Wait for all onboarded servers to appear as connected in COM ---
-    if ($OnboardedServers.Count -gt 0) {
+    # --- Pass 2: Wait for the onboarded servers to appear as connected in COM ---
+    # Servers are matched by serial number and by iLO IP: COM only reports the iLO IP once it has inventoried
+    # the iLO, which can happen well after the server shows as connected. iLOs whose onboarding reported an error
+    # are watched too, as the connection may still have succeeded (e.g. an error after the iLO was connected).
+    $ConnectedIPs = [System.Collections.Generic.HashSet[string]]::new()
+    $WatchedServers = @(foreach ($Result in $OnboardingResults) {
+            [pscustomobject]@{
+                iLOIP        = $Result.iLOIP
+                SerialNumber = if ($Result.SerialNumber -and $Result.SerialNumber -ne 'N/A') { $Result.SerialNumber } else { $null }
+                Expected     = $Result.Status -eq 'Complete'
+            }
+        })
+    $ExpectedCount = @($WatchedServers | Where-Object Expected).Count
+
+    if ($ExpectedCount -gt 0) {
 
         # Allow 5 min base (minimum observed connection time) + 1 min per server for variability
         # e.g. 1 server → 6 min, 2 servers → 7 min, 5 servers → 10 min
-        $WaitTimeSeconds = 300 + 60 * $OnboardedServers.Count
+        $WaitTimeSeconds = 300 + 60 * $ExpectedCount
         $WaitTimeMinutes = [Math]::Round($WaitTimeSeconds / 60, 1)
 
-        Write-Info "Waiting for all $($OnboardedServers.Count) server(s) to appear as connected in COM (timeout: ${WaitTimeMinutes} min)..."
+        Write-Info "Waiting for all $ExpectedCount server(s) to appear as connected in COM (timeout: ${WaitTimeMinutes} min)..."
         $ElapsedSeconds = 0
         $CheckIntervalSeconds = 15
-        $ConnectedIPs = [System.Collections.Generic.HashSet[string]]::new()
+        $ConnectedExpected = 0
 
-        while ($ConnectedIPs.Count -lt $OnboardedServers.Count -and $ElapsedSeconds -lt $WaitTimeSeconds) {
+        while ($ConnectedExpected -lt $ExpectedCount -and $ElapsedSeconds -lt $WaitTimeSeconds) {
             Start-Sleep -Seconds $CheckIntervalSeconds
             $ElapsedSeconds += $CheckIntervalSeconds
 
@@ -1292,34 +1647,46 @@ if ($OnlyProvision -or -not $OnlyCleanup) {
             $PercentComplete = [Math]::Min(100, [Math]::Round(($ElapsedSeconds / $WaitTimeSeconds) * 100))
             $Remaining = $WaitTimeSeconds - $ElapsedSeconds
             Write-Progress -Activity "Waiting for server(s) to appear connected in COM" `
-                -Status "$($ConnectedIPs.Count) of $($OnboardedServers.Count) connected — ${ElapsedSeconds}s elapsed, ${Remaining}s remaining" `
+                -Status "$ConnectedExpected of $ExpectedCount connected — ${ElapsedSeconds}s elapsed, ${Remaining}s remaining" `
                 -PercentComplete $PercentComplete
 
             try {
-                $COMServersCheck = Get-HPECOMServer -Region $COMRegion
-                if ($COMServersCheck) {
-                    foreach ($COMServer in $COMServersCheck) {
-                        if ($COMServer.state.connected -eq $true -and $OnboardedServers -contains $COMServer.iLOIPAddress) {
-                            if ($ConnectedIPs.Add($COMServer.iLOIPAddress)) {
-                                Write-Success "iLO $($COMServer.iLOIPAddress) is now connected in COM ($($ConnectedIPs.Count)/$($OnboardedServers.Count))"
-                            }
+                $COMConnectedServers = @(Get-HPECOMServer -Region $COMRegion | Where-Object { $_.state.connected -eq $true })
+
+                foreach ($Watched in $WatchedServers) {
+                    if ($ConnectedIPs.Contains($Watched.iLOIP)) { continue }
+
+                    $Match = $COMConnectedServers | Where-Object {
+                        ($Watched.SerialNumber -and $_.hardware.serialNumber -eq $Watched.SerialNumber) -or $_.iLOIPAddress -eq $Watched.iLOIP
+                    } | Select-Object -First 1
+
+                    if ($Match) {
+                        [void]$ConnectedIPs.Add($Watched.iLOIP)
+                        if ($Watched.Expected) {
+                            $ConnectedExpected++
+                            Write-Success "iLO $($Watched.iLOIP) is now connected in COM ($ConnectedExpected/$ExpectedCount)"
+                        }
+                        else {
+                            Write-Success "iLO $($Watched.iLOIP) is connected in COM despite the error reported during onboarding"
                         }
                     }
                 }
             }
             catch {
-                Write-Failure "Error checking device connection status: $($_.Exception.Message)"
+                Write-Failure "Error checking device connection status (retrying in ${CheckIntervalSeconds}s): $($_.Exception.Message)"
             }
         }
 
         # Dismiss the progress bar
         Write-Progress -Activity "Waiting for server(s) to appear connected in COM" -Completed
 
-        $NotConnected = $OnboardedServers | Where-Object { $_ -notin $ConnectedIPs }
-        foreach ($IP in $NotConnected) {
-            Write-Info "iLO $IP did not appear as connected within the timeout period — continuing anyway"
+        foreach ($Watched in $WatchedServers | Where-Object { $_.Expected -and -not $ConnectedIPs.Contains($_.iLOIP) }) {
+            Write-Info "iLO $($Watched.iLOIP) did not appear as connected within the timeout period — continuing anyway"
         }
     }
+
+    # Include the iLOs that recovered from an onboarding error (kept in the original server order)
+    $OnboardedServers = @($Servers.iLOIP | Where-Object { $_ -in $OnboardedServers -or $ConnectedIPs.Contains($_) })
 
 
     #EndRegion
@@ -1737,6 +2104,27 @@ if (-not $OnlyProvision) {
             $CleanupErrors += "Device retrieval: $($_.Exception.Message)"
         }
     
+        # Record the iLO of every server managed in Compute Ops Management, before devices are removed
+        # from the service (they are no longer listed in COM afterwards). The server list is not needed:
+        # credentials come from it when the iLO is listed there, otherwise the shared iLO password is used.
+        $iLOsToDisconnect = @()
+        try {
+            $COMServersBeforeCleanup = @(Get-HPECOMServer -Region $COMRegion | Where-Object { $_.iLOIPAddress })
+            $iLOsToDisconnect = @(foreach ($COMServer in $COMServersBeforeCleanup) {
+                    $ConfiguredServer = $Servers | Where-Object { $_.iLOIP -eq $COMServer.iLOIPAddress } | Select-Object -First 1
+                    [pscustomobject]@{
+                        iLOIP       = $COMServer.iLOIPAddress
+                        iLOUsername = if ($ConfiguredServer.iLOUsername) { $ConfiguredServer.iLOUsername } else { 'Administrator' }
+                        Password    = if ($iLOPasswords[$COMServer.iLOIPAddress]) { $iLOPasswords[$COMServer.iLOIPAddress] } else { Get-SharediLOPassword }
+                    }
+                })
+            Write-Info "Found $($iLOsToDisconnect.Count) server iLO(s) to disconnect from Compute Ops Management"
+        }
+        catch {
+            Write-Failure "Error getting servers from Compute Ops Management: $($_.Exception.Message)"
+            $CleanupErrors += "COM server retrieval: $($_.Exception.Message)"
+        }
+
         # Remove device assignments from service
         try {
             Write-Info "Removing device assignments from service..."
@@ -1760,45 +2148,107 @@ if (-not $OnlyProvision) {
             $CleanupErrors += "Device removal: $($_.Exception.Message)"
         }
     
-        # Disconnect iLOs from COM
+        # Disconnect iLOs from COM (in parallel, using the same concurrency limit as onboarding)
+        # The COM connection is always disabled on the iLO itself through Redfish: once the servers are removed
+        # from the service, iLOs report 'Disabled by HPE Compute Ops Management' but remain enabled for COM.
         try {
-            Write-Info "Disconnecting iLO(s) from Compute Ops Management..."
-            foreach ($Server in $Servers) {
-                try {
-                    $iLOSecurePassword = ConvertTo-SecureString $Server.iLOPassword -AsPlainText -Force
-                    $iLOCredential = New-Object System.Management.Automation.PSCredential ($Server.iLOUsername, $iLOSecurePassword)
-                
-                    # Check if HPEiLOCmdlets module is available
-                    if (Get-Module -ListAvailable -Name HPEiLOCmdlets) {
-                        Import-Module HPEiLOCmdlets -ErrorAction SilentlyContinue
-                        $connection = Connect-HPEiLO -Address $Server.iLOIP -Credential $iLOCredential -DisableCertificateAuthentication -ErrorAction Stop -WarningAction SilentlyContinue
-                    
-                        if ($connection) {
-                            $comStatus = Get-HPEiLOComputeOpsManagementStatus -Connection $connection -ErrorAction Stop | Select-Object -ExpandProperty CloudConnectStatus
-                            # write-host "iLO COM Status: $comStatus"
-                            if ($comStatus -eq "Connected") {
-                                Disable-HPEiLOComputeOpsManagement -Connection $connection -ErrorAction Stop | Out-Null
-                                Write-Success "iLO $($Server.iLOIP) disconnected from COM"
-                            }
-                            elseif ($comStatus -eq "NotEnabled") {
-                                Write-Info "iLO $($Server.iLOIP) is already disconnected from COM (likely unregistered by the service removal step)"
-                            }
-                            else {
-                                Write-Info "iLO $($Server.iLOIP) COM status is '$comStatus' - skipping disconnect"
-                            }
+            if ($iLOsToDisconnect.Count -gt 0) {
+                $DisconnectThrottleLimit = [Math]::Max(1, [Math]::Min($OnboardingThrottleLimit, $iLOsToDisconnect.Count))
+                Write-Info "Disconnecting $($iLOsToDisconnect.Count) iLO(s) from Compute Ops Management in parallel (up to $DisconnectThrottleLimit at a time)..."
+                $DisconnectProcessed = 0
 
-                            Disconnect-HPEiLO -Connection $connection -ErrorAction SilentlyContinue | Out-Null
+                $iLOsToDisconnect | ForEach-Object -ThrottleLimit $DisconnectThrottleLimit -Parallel {
+                    $Server = $_
+                    $Result = [pscustomobject]@{ iLOIP = $Server.iLOIP; Outcome = 'Failed'; Details = $null; Attempts = 0 }
+                    $iLOBaseURL = "https://$($Server.iLOIP)"
+                    $MaxAttempts = 3
+
+                    # Network and iLO-side errors are retried; definitive client errors (e.g. 401 bad credentials) are not
+                    for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+                        $Result.Attempts = $Attempt
+                        $Result.Outcome = 'Failed'
+                        $Result.Details = $null
+                        $SessionUrl = $null
+                        $Headers = $null
+                        $StatusCode = $null
+
+                        try {
+                            # Open a Redfish session on the iLO
+                            $LoginBody = @{ UserName = $Server.iLOUsername; Password = [System.Net.NetworkCredential]::new('', $Server.Password).Password } | ConvertTo-Json
+                            $Login = Invoke-WebRequest -Method POST -Uri "$iLOBaseURL/redfish/v1/SessionService/Sessions/" -Body $LoginBody -ContentType 'application/json' -SkipCertificateCheck -ErrorAction Stop
+                            $LoginBody = $null
+                            $Token = @($Login.Headers['X-Auth-Token'])[0]
+                            if (-not $Token) { throw "No session token returned by the iLO" }
+                            $Headers = @{ 'X-Auth-Token' = $Token }
+                            $Location = @($Login.Headers['Location'])[0]
+                            $SessionUrl = if ($Location -match '^https?://') { $Location } elseif ($Location) { $iLOBaseURL + $Location } else { $null }
+
+                            $GetCloudConnect = { (Invoke-RestMethod -Uri "$iLOBaseURL/redfish/v1/Managers/1/" -Headers $Headers -SkipCertificateCheck -ErrorAction Stop).Oem.Hpe.CloudConnect }
+                            $Before = & $GetCloudConnect
+                            $BeforeText = (@($Before.CloudConnectStatus, $Before.FailReason) | Where-Object { $_ }) -join ', '
+
+                            try {
+                                Invoke-RestMethod -Method POST -Uri "$iLOBaseURL/redfish/v1/Managers/1/Actions/Oem/Hpe/HpeiLO.DisableCloudConnect/" -Headers $Headers -Body '{}' -ContentType 'application/json' -SkipCertificateCheck -ErrorAction Stop | Out-Null
+
+                                # Wait (up to ~30s) for the iLO to leave the connected states
+                                $Checks = 0
+                                do {
+                                    Start-Sleep -Seconds 3
+                                    $Checks++
+                                    $After = & $GetCloudConnect
+                                } while ($After.CloudConnectStatus -in 'Connected', 'ConnectionInProgress' -and $Checks -lt 10)
+
+                                if ($After.CloudConnectStatus -in 'Connected', 'ConnectionInProgress') {
+                                    $Result.Details = "COM connection still reported as '$($After.CloudConnectStatus)' after disabling (was: $BeforeText)"
+                                }
+                                else {
+                                    $Result.Outcome = 'Disconnected'
+                                    $Result.Details = "was: $BeforeText"
+                                }
+                            }
+                            catch {
+                                if ($_.Exception.Response) { $StatusCode = [int]$_.Exception.Response.StatusCode }
+                                # The iLO can refuse to disable a connection that is not enabled at all
+                                if ($Before.CloudConnectStatus -eq 'NotEnabled' -and $Before.FailReason -ne 'DisabledByCOM') {
+                                    $Result.Outcome = 'AlreadyDisconnected'
+                                }
+                                else {
+                                    $Result.Details = "Failed to disable the COM connection (was: $BeforeText): $($_.Exception.Message)"
+                                }
+                            }
+                        }
+                        catch {
+                            if ($_.Exception.Response) { $StatusCode = [int]$_.Exception.Response.StatusCode }
+                            $Result.Details = if ($_.Exception.Message) { $_.Exception.Message } else { "iLO disconnect failed!" }
+                        }
+                        finally {
+                            if ($SessionUrl -and $Headers) {
+                                Invoke-RestMethod -Method DELETE -Uri $SessionUrl -Headers $Headers -SkipCertificateCheck -ErrorAction SilentlyContinue | Out-Null
+                            }
+                        }
+
+                        if ($Result.Outcome -ne 'Failed' -or ($StatusCode -ge 400 -and $StatusCode -lt 500) -or $Attempt -eq $MaxAttempts) { break }
+                        Start-Sleep -Seconds 10
+                    }
+
+                    $Result
+                } | ForEach-Object {
+                    # Results arrive as each iLO finishes and are reported immediately
+                    $Disconnect = $_
+                    $DisconnectProcessed++
+                    $Counter = "[{0}/{1}]" -f $DisconnectProcessed, $iLOsToDisconnect.Count
+                    switch ($Disconnect.Outcome) {
+                        'Disconnected'        { Write-Success "$Counter iLO $($Disconnect.iLOIP) disconnected from COM ($($Disconnect.Details))$(if ($Disconnect.Attempts -gt 1) { " after $($Disconnect.Attempts) attempts" })" }
+                        'AlreadyDisconnected' { Write-Info "$Counter iLO $($Disconnect.iLOIP) is already disconnected from COM" }
+                        default {
+                            Write-Failure "$Counter Error disconnecting iLO $($Disconnect.iLOIP)$(if ($Disconnect.Attempts -gt 1) { " (after $($Disconnect.Attempts) attempts)" }): $($Disconnect.Details)"
+                            $CleanupErrors += "iLO disconnect ($($Disconnect.iLOIP)): $($Disconnect.Details)"
                         }
                     }
-                    else {
-                        Write-Info "HPEiLOCmdlets module not available - skipping iLO disconnect"
-                        break
-                    }
                 }
-                catch {
-                    Write-Failure "Error disconnecting iLO $($Server.iLOIP): $($_.Exception.Message)"
-                    $CleanupErrors += "iLO disconnect: $($_.Exception.Message)"
-                }
+            }
+            else {
+                Write-Info "No servers found in Compute Ops Management - no iLO to disconnect"
             }
         }
         catch {
@@ -1882,21 +2332,24 @@ if (-not $OnlyProvision) {
                     }
                     Write-Success "Connected to parking lot workspace '$ParkingLotWorkspace'"
 
+                    # One batched call: the cmdlet reads the device list once and adds all devices in a single request
                     $deviceMoveFailures = 0
-                    foreach ($device in $DevicesBeforeCleanup) {
-                        try {
-                            Add-HPEGLDeviceCompute -SerialNumber $device.serialnumber -PartNumber $device.partNumber | Out-Null
-                            $iLOIP = if ($COMServers) { ($COMServers | Where-Object { $_.hardware.serialNumber -eq $device.serialnumber }).iLOIPAddress } else { $null }
-                            $iLOMsg = if ($iLOIP) { " with iLO IP $iLOIP" } else { "" }
-                            Write-Success "Device '$($device.serialnumber)'$iLOMsg moved to parking lot"
-                        }
-                        catch {
-                            Write-Failure "Error moving device '$($device.serialnumber)': $($_.Exception.Message)"
-                            $CleanupErrors += "Device move: $($_.Exception.Message)"
-                            $deviceMoveFailures++
+                    $MoveResults = @($DevicesBeforeCleanup | Select-Object serialNumber, partNumber | Add-HPEGLDeviceCompute)
+                    foreach ($MoveResult in $MoveResults) {
+                        $iLOIP = if ($COMServers) { ($COMServers | Where-Object { $_.hardware.serialNumber -eq $MoveResult.SerialNumber }).iLOIPAddress } else { $null }
+                        $iLOMsg = if ($iLOIP) { " with iLO IP $iLOIP" } else { "" }
+                        switch ($MoveResult.Status) {
+                            'Complete' { Write-Success "Device '$($MoveResult.SerialNumber)'$iLOMsg moved to parking lot" }
+                            'Warning'  { Write-Info "Device '$($MoveResult.SerialNumber)'$iLOMsg is already in the parking lot workspace" }
+                            default {
+                                $MoveError = if ($MoveResult.Details.Error) { $MoveResult.Details.Error } else { "Device cannot be added to the parking lot workspace!" }
+                                Write-Failure "Error moving device '$($MoveResult.SerialNumber)': $MoveError"
+                                $CleanupErrors += "Device move ($($MoveResult.SerialNumber)): $MoveError"
+                                $deviceMoveFailures++
+                            }
                         }
                     }
-                
+                    if ($MoveResults.Count -lt $DevicesBeforeCleanup.Count) { $deviceMoveFailures++ }
                     # Wait for device moves to propagate
                     Write-Info "Waiting for device moves to propagate..."
                     Start-Sleep -Seconds 10
@@ -1911,19 +2364,22 @@ if (-not $OnlyProvision) {
                 # No parking lot configured — permanently remove devices from the workspace
                 try {
                     Write-Info "No parking lot workspace configured. Permanently removing $($DevicesBeforeCleanup.Count) device(s) from workspace..."
+                    # One batched call: the cmdlet reads the device list once and removes all devices in a single request
                     $deviceRemoveFailures = 0
-                    foreach ($device in $DevicesBeforeCleanup) {
-                        try {
-                            Remove-HPEGLDevice -SerialNumber $device.serialNumber -Force | Out-Null
-                            Write-Success "Device '$($device.serialNumber)' permanently removed from workspace"
-                        }
-                        catch {
-                            Write-Failure "Error removing device '$($device.serialNumber)': $($_.Exception.Message)"
-                            $CleanupErrors += "Device removal: $($_.Exception.Message)"
-                            $deviceRemoveFailures++
+                    $RemoveResults = @($DevicesBeforeCleanup.serialNumber | Remove-HPEGLDevice -Force)
+                    foreach ($RemoveResult in $RemoveResults) {
+                        switch ($RemoveResult.Status) {
+                            'Complete' { Write-Success "Device '$($RemoveResult.SerialNumber)' permanently removed from workspace" }
+                            'Warning'  { Write-Info "Device '$($RemoveResult.SerialNumber)' is no longer in the workspace" }
+                            default {
+                                $RemoveError = if ($RemoveResult.Details) { $RemoveResult.Details } else { "Device cannot be removed from the workspace!" }
+                                Write-Failure "Error removing device '$($RemoveResult.SerialNumber)': $RemoveError"
+                                $CleanupErrors += "Device removal ($($RemoveResult.SerialNumber)): $RemoveError"
+                                $deviceRemoveFailures++
+                            }
                         }
                     }
-                    $allDevicesMoved = $deviceRemoveFailures -eq 0
+                    if ($RemoveResults.Count -lt $DevicesBeforeCleanup.Count) { $deviceRemoveFailures++ }                    $allDevicesMoved = $deviceRemoveFailures -eq 0
                 }
                 catch {
                     Write-Failure "Error removing devices: $($_.Exception.Message)"
