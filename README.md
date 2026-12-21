@@ -1,6 +1,19 @@
 # HPE Compute Ops Management PowerShell Library 
 
-The HPE Compute Ops Management PowerShell library (`HPECOMCmdlets`) offers a comprehensive suite of cmdlets designed to manage and automate your HPE GreenLake environment. By leveraging this library, users can seamlessly interact with HPE GreenLake and Compute Ops Management services directly from the PowerShell command line, enabling efficient integration into existing automation workflows and enhancing operational efficiency.
+Managing HPE GreenLake and HPE Compute Ops Management through their web consoles works well for interactive tasks, but repetitive operations, large deployments, and fleet-wide changes quickly become time-consuming and hard to keep consistent. The REST APIs make automation possible, but you must first handle authentication, tokens, pagination, errors, and asynchronous jobs yourself.
+
+The HPE Compute Ops Management PowerShell library (`HPECOMCmdlets`) bridges this gap with a comprehensive suite of cmdlets that hides the underlying API complexity. You manage HPE GreenLake and Compute Ops Management directly from PowerShell, run operations consistently at scale, reduce manual effort and configuration errors, and seamlessly integrate HPE infrastructure management into your existing automation workflows.
+
+> 🎯 **Focus on what you want to automate, not on how to interact with the APIs.**
+
+**What you can do:**
+
+- **Workspaces and access**: create and manage workspaces, users, roles, and scope groups
+- **Devices and subscriptions**: add devices and assign subscriptions, locations, and tags in bulk
+- **Server onboarding**: connect iLOs to Compute Ops Management directly, through a web proxy, or through an HPE Secure Gateway
+- **Server configuration**: define BIOS, storage, iLO, and firmware settings, server groups, and policies
+- **Operations and lifecycle**: run or schedule firmware updates and other jobs, and report on inventory, health, and compliance
+- **Flexible authentication**: HPE account with MFA, or enterprise single sign-on with Okta, Microsoft Entra ID, and Ping Identity
 
 This library is actively maintained with continuous updates to support new HPE GreenLake features as they are released.
 
@@ -12,7 +25,7 @@ This library is actively maintained with continuous updates to support new HPE G
 
 | Version | Last Updated | Downloads | Status | PowerShell |
 |---------|--------------|-----------|--------|------------|
-| 1.0.29 | November 2026 | [![PS Gallery][GL-master-psgallery-badge]][GL-master-psgallery-link] | [![Build Status](https://img.shields.io/badge/status-stable-green)](https://github.com/jullienl/HPE-COM-PowerShell-Library) | [![PowerShell 7+](https://img.shields.io/badge/PowerShell-7%2B-blue)](https://github.com/PowerShell/PowerShell) |
+| 1.0.30 | December 2026 | [![PS Gallery][GL-master-psgallery-badge]][GL-master-psgallery-link] | [![Build Status](https://img.shields.io/badge/status-stable-green)](https://github.com/jullienl/HPE-COM-PowerShell-Library) | [![PowerShell 7+](https://img.shields.io/badge/PowerShell-7%2B-blue)](https://github.com/PowerShell/PowerShell) |
 
 📋 **[Release Notes & Changelog](https://github.com/jullienl/HPE-COM-PowerShell-Library/releases)** - see what's new in each version.
 
@@ -974,7 +987,7 @@ A single successful-connection event looks like this (all values are examples; n
   "name": "HPECOMCmdlets.Connect",
   "properties": {
     "module_name": "HPECOMCmdlets",
-    "module_version": "1.0.29",
+    "module_version": "1.0.30",
     "ps_version": "7.4.6",
     "ps_host": "ConsoleHost",
     "os_platform": "Win32NT",
@@ -1005,7 +1018,7 @@ A rejected sign-in event (`HPECOMCmdlets.ConnectRejected`) carries the same base
 {
   "name": "HPECOMCmdlets.ConnectRejected",
   "properties": {
-    "module_version": "1.0.29",
+    "module_version": "1.0.30",
     "os_platform": "Win32NT",
     "environment": "Production",
     "anon_id": "a1b2c3d4e5f60718",

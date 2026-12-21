@@ -4230,6 +4230,10 @@ For SSO configuration instructions, see https://support.hpe.com/hpesc/public/doc
         $ssoFallback = $false           # Set to $true when -Credential detects a federated SSO account via idx.email.verification.required
         $ssoFallbackPassword = $null    # SecureString password extracted from $Credential when SSO fallback is triggered
         $postAuthSsoRetryAttempted = $false  # One-shot guard: set to $true once a post-authentication (0-workspace) SSO retry has been triggered, to prevent infinite loops
+        # One-shot guard: set to $true when Okta rejected the password (E0000004) of an account the SSO broker could not
+        # classify (no login_type) and the sign-in was handed to the SSO flow, mirroring the browser's "choose how you want
+        # to sign in" page. Such an email can hold both a local HPE account and a federated IdP identity with different passwords.
+        $ambiguousOktaPasswordRejected = $false
         # Reset per-connection flag: set to $true only when a genuine Entra ID password + MFA step-up
         # (PhoneAppNotification push or PhoneAppOTP/TOTP) completes successfully. It proves the password
         # was accepted as a primary factor, so a resulting 0-workspace account is a real no-workspace
@@ -6040,6 +6044,9 @@ To report issues or request Classic Engine support:
                             Write-Progress -Id 0 -Activity "Connecting to HPE GreenLake" -Status "Failed" -Completed
                         }
                         "[{0}] Failed at IdP authentication: {1}" -f $functionName, $_.Exception.Message | Write-Verbose
+                        # ThrowTerminatingError bypasses this function's outer catch; a bare throw lets that catch report
+                        # the rejected HPE password together with the IdP error for the ambiguous-account SSO retry.
+                        if ($ambiguousOktaPasswordRejected) { throw }
                         # Re-throw the original error without wrapping it again
                         $PSCmdlet.ThrowTerminatingError($_)
                     }
@@ -6143,8 +6150,62 @@ Error: $($_.Exception.Message)
                     $htmlPreview = $responseStep13.Content.Substring(0, [Math]::Min(2000, $responseStep13.Content.Length))
                     "[{0}] Full HTML preview (first 2000 chars):`n{1}" -f $functionName, $htmlPreview | ForEach-Object { Format-HPERedactedText -Text $_ } | Write-Verbose
 
-                    # Log the response URL
-                    "[{0}] Response URL: {1}" -f $functionName, $responseStep13.BaseResponse.ResponseUri.AbsoluteUri | Write-Verbose
+                    # Final URL after redirects: PowerShell 7 exposes it on RequestMessage, Windows PowerShell 5.1 on ResponseUri.
+                    $step13FinalUrl = try { $responseStep13.BaseResponse.RequestMessage.RequestUri.AbsoluteUri } catch { $null }
+                    if (-not $step13FinalUrl) { $step13FinalUrl = try { $responseStep13.BaseResponse.ResponseUri.AbsoluteUri } catch { $null } }
+                    $step13LandedOn = try { ([uri]$step13FinalUrl).GetLeftPart([System.UriPartial]::Path) } catch { '(unknown)' }
+                    "[{0}] Response URL: {1}" -f $functionName, $step13LandedOn | Write-Verbose
+
+                    # HPE's sign-in broker rejects a SAML sign-in by redirecting to its '/sso/error?error=<base64 JSON>' page
+                    # (JSON carries 'errorCode' and 'debugId'), or restarts the sign-in on '/sso/continue'. Neither page carries
+                    # a stateToken, so report the broker's own error instead of the generic STEP 14 failure.
+                    if ($step13LandedOn -match '/sso/(error|continue)/?$') {
+                        $brokerPage = $matches[1]
+                        $brokerErrorCode = $null
+                        $brokerDebugId = $null
+                        $brokerErrorRaw = ([uri]$step13FinalUrl).Query.TrimStart('?') -split '&' | Where-Object { $_ -like 'error=*' } | Select-Object -First 1 | ForEach-Object { $_.Substring(6) }
+                        if ($brokerErrorRaw) {
+                            try {
+                                $b64 = [uri]::UnescapeDataString($brokerErrorRaw).Replace('-', '+').Replace('_', '/').Replace(' ', '+')
+                                $b64 = $b64.PadRight($b64.Length + ((4 - $b64.Length % 4) % 4), '=')
+                                $brokerError = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json -ErrorAction Stop
+                                $brokerErrorCode = $brokerError.errorCode
+                                $brokerDebugId = $brokerError.debugId
+                                "[{0}] HPE sign-in broker error payload: {1}" -f $functionName, ($brokerError | ConvertTo-Json -Compress -Depth 5) | ForEach-Object { Format-HPERedactedText -Text $_ } | Write-Verbose
+                            }
+                            catch {
+                                "[{0}] Unable to decode the HPE sign-in broker 'error' parameter: {1}" -f $functionName, $_.Exception.Message | Write-Verbose
+                            }
+                        }
+
+                        if (-not $NoProgress) {
+                            Update-ProgressBar -CompletedSteps $totalSteps -TotalSteps $totalSteps -CurrentActivity "Failed" -Id 0
+                            Write-Progress -Id 0 -Activity "Connecting to HPE GreenLake" -Status "Failed" -Completed
+                        }
+                        try { Send-HPECOMTelemetry -EventType 'ConnectRejected' -AuthMethod "SSO-$idpType" -FailureReason $(if ($brokerErrorCode) { "broker-$brokerErrorCode" } else { "broker-$brokerPage" }) -FailureStage 'saml-acs' -NoProgress $NoProgress } catch { }
+
+                        $brokerDetails = @()
+                        if ($brokerErrorCode) { $brokerDetails += "   Error code     : $brokerErrorCode" }
+                        if ($brokerDebugId) { $brokerDetails += "   Error reference: $brokerDebugId" }
+                        $brokerDetailsText = if ($brokerDetails) { "`n" + ($brokerDetails -join "`n") + "`n" } else { '' }
+
+                        Write-Error @"
+Authentication failed: HPE GreenLake rejected the single sign-on response for '$Username'.
+
+Your identity provider ($idpType) authenticated you successfully, but the HPE GreenLake sign-in service
+refused the SAML assertion and returned its error page instead of completing the sign-in.
+$brokerDetailsText
+This usually indicates a SAML SSO configuration problem, for example:
+ - The SAML attributes sent by the identity provider (NameID/email, first name, last name, and the
+   HPE GreenLake role attribute) do not match what the SSO profile expects
+ - The account or its email domain is not mapped to an HPE GreenLake workspace or SSO profile
+ - The identity provider signing certificate or entity ID does not match the HPE GreenLake SSO configuration
+
+Try signing in with the same account in a browser at https://common.cloud.hpe.com. If the browser shows
+the same error, contact your HPE GreenLake workspace administrator or HPE support and provide the error
+reference above. For SSO setup prerequisites, see: $script:HelpUrl
+"@ -ErrorAction Stop
+                    }
                     $completedSteps++
                     }
                     # End of the SAML-only block (STEP 13)
@@ -6849,6 +6910,18 @@ Use -PasswordlessSSOEmail instead:
                         }
                         catch {
                             "[{0}] Failed to parse error response: {1}" -f $functionName, $_.Exception.Message | Write-Verbose
+                        }
+
+                        # Ambiguous broker account whose local HPE (Okta) password was rejected: the same email may be a
+                        # federated IdP identity with a different password, so try the SSO flow before failing.
+                        # Must stay directly in this catch (not in the foreach/switch below) so 'continue' re-enters the do loop.
+                        if ($StatusCode -eq 401 -and $isBrokerAmbiguous -and -not $ambiguousOktaPasswordRejected -and $PSBoundParameters.ContainsKey('Credential') -and $Username -notmatch '@hpe\.com$' -and (@($errorBody.messages.value.i18n.key) -contains 'errors.E0000004')) {
+                            "[{0}] Okta rejected the password of ambiguous broker account '{1}'. Retrying through the SSO (SAML/OIDC) flow." -f $functionName, (Format-HPERedactedText -Text $Username) | Write-Verbose
+                            $ambiguousOktaPasswordRejected = $true
+                            $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+                            $ssoFallback = $true
+                            $ssoFallbackPassword = $Credential.Password
+                            continue
                         }
 
                         if ($StatusCode -eq 401) {
@@ -9479,6 +9552,18 @@ Use -PasswordlessSSOEmail instead:
                                 "[{0}] Failed to parse error response: {1}" -f $functionName, $_.Exception.Message | Write-Verbose
                             }
 
+                            # Ambiguous broker account whose local HPE (Okta) password was rejected: the same email may be a
+                            # federated IdP identity with a different password, so try the SSO flow before failing.
+                            # Must stay directly in this catch (not in the foreach/switch below) so 'continue' re-enters the do loop.
+                            if ($StatusCode -eq 401 -and $isBrokerAmbiguous -and -not $ambiguousOktaPasswordRejected -and $PSBoundParameters.ContainsKey('Credential') -and $Username -notmatch '@hpe\.com$' -and (@($errorBody.messages.value.i18n.key) -contains 'errors.E0000004')) {
+                                "[{0}] Okta rejected the password of ambiguous broker account '{1}'. Retrying through the SSO (SAML/OIDC) flow." -f $functionName, (Format-HPERedactedText -Text $Username) | Write-Verbose
+                                $ambiguousOktaPasswordRejected = $true
+                                $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+                                $ssoFallback = $true
+                                $ssoFallbackPassword = $Credential.Password
+                                continue
+                            }
+
                             if ($StatusCode -eq 401) {
                                 if ($errorBody -and $errorBody.messages -and $errorBody.messages.value) {
                                     foreach ($message in $errorBody.messages.value) {
@@ -10616,6 +10701,18 @@ Your Identity Provider enforces passwordless authentication. Use -PasswordlessSS
         }
         catch {
             $_flowEx = $_.Exception
+            # The SSO retry of an ambiguous account whose HPE password was rejected also failed: report both, so a user who
+            # simply mistyped a local HPE password is not told only about the federated IdP.
+            if ($ambiguousOktaPasswordRejected -and $_flowEx -is [Microsoft.PowerShell.Commands.WriteErrorException]) {
+                if (-not $NoProgress) {
+                    Write-Progress -Id 0 -Activity "Connecting to HPE GreenLake" -Status "Failed" -Completed
+                }
+                Write-Error @"
+Authentication failed: HPE GreenLake rejected the credentials for '$Username', and signing in through your organization's identity provider also failed.
+
+Identity provider error: $($_flowEx.Message -replace '^Authentication failed:\s*', '')
+"@ -ErrorAction Stop
+            }
             # Re-throw deliberate, already-actionable terminations (the flow's own Write-Error/validation)
             # and genuine connectivity problems unchanged — only reframe truly unexpected errors.
             $_isDeliberate = $_flowEx -is [Microsoft.PowerShell.Commands.WriteErrorException]
@@ -11820,6 +11917,7 @@ Example:
         }
 
         $step = 1
+        $switchedWorkspaceName = $null
         #EndRegion
 
         # Resolve user API base URL (supports alternate environments via $Global:HPEGLUserApiBaseURL set by Connect-HPEGL)
@@ -12595,7 +12693,8 @@ If the problem persists, check HPE GreenLake service status or contact support.
                 $ccsSessionValue = ($cookies | Where-Object { $_.Name -eq 'ccs-session' }).Value
                 $Global:HPEGreenLakeSession.ccsSid = $ccsSessionValue
                 $Global:HPEGreenLakeSession.workspaceId = $WorkspaceId
-                $Global:HPEGreenLakeSession.workspace = $Name
+                # Published after the API credential is created, so a failed switch is retried instead of reported as already connected
+                $switchedWorkspaceName = $Name
             }
             catch {
                 if (-not $NoProgress) {
@@ -12975,6 +13074,8 @@ Manually remove old credentials via the HPE GreenLake web portal (Manage Workspa
             #EndRegion Generate COM job template variables
 
         }
+
+        if ($switchedWorkspaceName) { $Global:HPEGreenLakeSession.workspace = $switchedWorkspaceName }
 
         #EndRegion Generate GLP API credential
 
@@ -14661,8 +14762,8 @@ Export-ModuleMember -Function 'Invoke-HPEGLWebRequest', 'Invoke-HPECOMWebRequest
 # SIG # Begin signature block
 # MIIn2gYJKoZIhvcNAQcCoIInyzCCJ8cCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDG/XOXuUn/KBw9
-# 7AzhtlF/j8SsRUjueRfBQL0mav0ufaCCDIMwggYaMIIEAqADAgECAhBiHW0MUgGe
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCCP7f3Qasp9W4+
+# hzyZEhbLy3vTTuPPWkqUoGUhN4wyGKCCDIMwggYaMIIEAqADAgECAhBiHW0MUgGe
 # O5B5FSCJIRwKMA0GCSqGSIb3DQEBDAUAMFYxCzAJBgNVBAYTAkdCMRgwFgYDVQQK
 # Ew9TZWN0aWdvIExpbWl0ZWQxLTArBgNVBAMTJFNlY3RpZ28gUHVibGljIENvZGUg
 # U2lnbmluZyBSb290IFI0NjAeFw0yMTAzMjIwMDAwMDBaFw0zNjAzMjEyMzU5NTla
@@ -14734,22 +14835,22 @@ Export-ModuleMember -Function 'Invoke-HPEGLWebRequest', 'Invoke-HPECOMWebRequest
 # ZSBTaWduaW5nIENBIFIzNgIRAMgx4fswkMFDciVfUuoKqr0wDQYJYIZIAWUDBAIB
 # BQCgfDAQBgorBgEEAYI3AgEMMQIwADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIB
 # BDAcBgorBgEEAYI3AgELMQ4wDAYKKwYBBAGCNwIBFTAvBgkqhkiG9w0BCQQxIgQg
-# 6Pt1n/bz3b7ooGnGlYeP4QEw/wMbsX8k7Guzv6ErtZEwDQYJKoZIhvcNAQEBBQAE
-# ggIAJUM58PZq/uck0RgbUu0qsRp+h7xWGBkMkSRgzSMuWZ1qHFM3rVTnNuhAZ6iC
-# tpuJ2fsfpOLNFK6OopgW1oM0u2JS32unsbLTG6NFGI9ZsoUzmZDC6WaeljLRVMEE
-# SZE+6tLHBMN/lUOizRQ/zqEL+Q+zizGywScZD6EDQ3CKLFZ5FmydzDiNxsgiKPL3
-# HXRZyUkeBFIZZDv1dylNo9Ztlco46r7TdwnYv2CzVuzfCQw2eZB+4iYioN6/OFF3
-# nkp2qYZfT+KCvwGTnTcnIh+8N2MaO2Vsa1AovIWLh146EJ+EeWPPOfkzErUOoCmA
-# 1CoxMPPeWXbwarPAcwVHTGXYb9TqMa0PYJdcGxPXSh8xVzmQCPkFkh2dnVgjwoO2
-# n+E1vF64Ye1HMU+Z3xAfREovb2EhmxwXwX2SsVN7yWnsg1C+tcsQxFENnAcvdclX
-# 8LdRBwRMxp7q+T5T9XFHZ/QGkacpHjsCMjeT1ervQ1lWNaHtzFP/UHFMnIORUfG7
-# wAz8586fTHBFY7yoBdTcgegltSgULNU0eJDfpmHHbcJmM2t8l5OYbss28fXeeXNj
-# sovYgrWm9vU0DrkqxAn3pZzZWl0e4i6m39i34qbdiwQHMN+OaHj8vpwgpyUflBLk
-# wlGnyLHVkEClbhISOexgRIRz+iPcQFikgOkLl8V2fu/sQFShgheXMIIXkwYKKwYB
+# vhQguCoKn1N9L43GN75sFqJNrfIgc3+8lVKKMwaAg+kwDQYJKoZIhvcNAQEBBQAE
+# ggIAc9DZYCLLF+mnK+ksjynH44hThk8L7K0mwvAR8kC39vL1/w7gYkrVzx36rKTp
+# o1qkxh+1gggWUUWAKJpCH8H8hzaICpqqCcY8VVZpPb28mCXt5jzWHPjwMyUIMqxA
+# rnvhK7E1M6gz682U0Dqgp25z3ct3XL0g+9MqLotkOH+wlBAbPk7xeTxjBOevlz0/
+# H2Yvl3+AFsclk4ErIqkW6h6iUjehzK481FoJ/MB50KN+WDZzV1qymvv6DM3d3NpS
+# dUh+2PEhB3m07OIgoyUzRQzex+8FeuxUQOO9Dmm4WiGd3GiwhtyLPHe6uClUes6p
+# TXo+8I1FbJ55zqK6fzWvgAjs9v9kuWUYH47MZ6/vE+GBRTlXbikXZWSlH8cmhp/3
+# 0yenoqN5nadLlOhfb4Y59wezyVL4iANIN7k/HHpL2y/4MqlcH8Rglgtirigwy9aF
+# t6tPgZ6Jxm8hKJotXUBrNe7IWl4lF0GkCNGbdkBppP4YUerODvRIuf9+Y+kyse3u
+# Nsk0DuCgoSFKcSdcVia9V0edHoqwOUQcJgmn7McakBxJ26eOc48hoq/+QpyUQrQM
+# gaEGnuNFc5K7MpOBToQW4b57BlCe6MLYoalkCHtt83QiVgkizfaQauBRCOYKQzKE
+# APOxEfykS3ZiG1qrMJRHd2k0LWqYEJiV/w029ufNF5WBuOahgheXMIIXkwYKKwYB
 # BAGCNwMDATGCF4Mwghd/BgkqhkiG9w0BBwKgghdwMIIXbAIBAzEPMA0GCWCGSAFl
 # AwQCAgUAMIGHBgsqhkiG9w0BCRABBKB4BHYwdAIBAQYJYIZIAYb9bAcBMEEwDQYJ
-# YIZIAWUDBAICBQAEMMLJe5abZzqN590Itwr4MwZAFMt2hCvy4Th/JqOM9pW3o/jy
-# jGWywOjTPd+uI4MbXwIQWvT+kmR7HqOCLVtRO0XTRRgPMjAyNjExMjYxNzU4NTBa
+# YIZIAWUDBAICBQAEMFjO1kerOhTH2aNtTEgYmbO9/PUaGPyZdTneZ4Y3/HimdT3K
+# E6+PyUuzURsb2Ej3ewIQUCf5hqh07p3sA/mlEZc77xgPMjAyNjEyMjExNDIzNTRa
 # oIITOjCCBu0wggTVoAMCAQICEA4euzIrXIp1PhI/Ic7Q8tkwDQYJKoZIhvcNAQEM
 # BQAwaTELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYD
 # VQQDEzhEaWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNI
@@ -14856,20 +14957,20 @@ Export-ModuleMember -Function 'Invoke-HPEGLWebRequest', 'Invoke-HPECOMWebRequest
 # CQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERp
 # Z2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIw
 # MjUgQ0ExAhAOHrsyK1yKdT4SPyHO0PLZMA0GCWCGSAFlAwQCAgUAoIHhMBoGCSqG
-# SIb3DQEJAzENBgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMTI2MTc1
-# ODUwWjArBgsqhkiG9w0BCRACDDEcMBowGDAWBBTpqKcjtIUE9eDhQ4tnPs6HzyxQ
+# SIb3DQEJAzENBgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMjIxMTQy
+# MzU0WjArBgsqhkiG9w0BCRACDDEcMBowGDAWBBTpqKcjtIUE9eDhQ4tnPs6HzyxQ
 # mzA3BgsqhkiG9w0BCRACLzEoMCYwJDAiBCBxHdd7HC5xsmHXVY1pnAB3yX0SAzCa
-# YI7cEFY0wVBQezA/BgkqhkiG9w0BCQQxMgQwaKDtdi5SKa604uvdtYq4zzYUvF4l
-# W9dnX0k+rn6yHwbBdw61QGZCf3cDLZjNMyQJMA0GCSqGSIb3DQEBAQUABIICAGmw
-# ZR1ioyPG91gvyTYP462aR78BvFHnFaIzUWHRK/Z4b9E7TZs0tA5soWDcwWQPCtGB
-# 5IuY9dLVknr/y0koY8fJbrGNdMPE8pFnzLCVH9SNBGu7k5SenUj0JLLbJgC1+sjV
-# lYl6NsV+56F67FD9lXmtjokQDuT1W4F5b2CShM8fgieEKx8ZlpCXrlPZ/KLqXnRY
-# xN1cNFj1w9ezq0JCAZi7vE90RTrkCV8u1P6LunkdYY+CDeytmCEkq/7OyCBWsMje
-# OmbWRu62KyoyrdxFpgxIM5Sl78kSB/O/Ocz17uxkllF+kO0snmP0SI5hrwkonKq/
-# SRlrKS0yfeacC5z8qWwpHYsenj1KbmfcEcM2jid+wk4PG5A2jab290kB7BBBl7rp
-# 53sjjDCig+pfWEd/LUMgwpIqEX9KyrtN6DjYlVR6O3AMX/q7tYfr9dzINfZH6/u+
-# P4ALTk0n4P7s2TGiwFDPL6Et4ST1YwDn9rx7INSVgrK+GTHOoq3WYPcnO3tS4jVR
-# ReHAArh5irRHUrHvgxauGEV8z0ZFC7fEhv9swaV+pKvVluGHUheusC68ImZABaXp
-# RE88ZQIYeXzK2jbIaxJo4G+1+xBQMuKRNDG2wY67IQDJrqQLfmmge26ga5+8wCdV
-# OziaSc2dKSUJC8ywo6DUD1CcA2kdMXVIxTlRL6j5
+# YI7cEFY0wVBQezA/BgkqhkiG9w0BCQQxMgQwuxcDOMlt9vPUJKuRcQ2eFBQfqh6q
+# yMTTHLSkax/7uDIh83VS/+4jwsCu6t9sV1YOMA0GCSqGSIb3DQEBAQUABIICAHWe
+# rzirzjf0Bb6U7AQQsGilSWqxo9KCDvcUc1Vw5kZIdG8N9Lyuu5lRQvB8+Ab5M816
+# C0Ksvt1t+/byLL3eZeaCtJhSb87Ogbp+Uig9CPJ2PvBjjag9u/1FWhQ2PExMgw/Y
+# ImI9LkSXiZ5vcjWzr2hRTu0qxCcwvcejsLL5uJmhdLbeW57GTNg1iEBWfWBghFtU
+# GXT5mkNNb7ODjUg4RwWvadywOvLk4Miy0DVZD6xYS/DAULiD0u2uonxlu2+d/BHX
+# 3bGY69V3yClrLwWkXzcSch09ysDqEdP+85N9ZK3qNOKng2HDCa+6iDGynanNbgMn
+# ihDYz39yo7hb2hRcsXhajj3d4Qj+qy8N/FyxvBFn2tB5rN1jybk4Cq6lAhbzOJpl
+# IbuRZTJuBwVbPwijpnBTd7MyxqvtZJ6kvi4/130WhjuI/Nt4uEvKTK0zr+yfgAYu
+# WEpD01eDM+0dzSXxmsBogaYy7oZ+piM1O/1EcnqlQhJu9UW+V2E97JY+szN3hp8s
+# T1Od/lx3smVY7Wz0ekOLgW0HE1uIU5TAQV2IlRJp7VLPv/YvNXwFd0L0pGe2l8+V
+# 04Uce6Arp4uQvceMhAGkX7K7NloXJv64acoY8kaW9bI+LULadYw5DFjlxJto2DH5
+# JbQYJnV5oIIFKbTfd5u8pvk+HatCOORgzcPQUg18
 # SIG # End signature block
