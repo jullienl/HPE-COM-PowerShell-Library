@@ -2,6 +2,12 @@
 
 using module .\Constants.psm1
 
+# Friendly names accepted by -EventType in the webhook subscription cmdlets, mapped to their HPE GreenLake event type.
+$script:GLWebhookEventTypes = [ordered]@{
+    'Audit log created'      = 'com.hpe.greenlake.audit-log.v1.logs.created'
+    'Expiring subscriptions' = 'com.hpe.greenlake.subscriptions.v1.expiring-subscriptions'
+}
+
 # Public Functions
 Function Get-HPEGLWebhook {
     <#
@@ -205,6 +211,7 @@ Function New-HPEGLWebhook {
     .DESCRIPTION
     This Cmdlet registers a new webhook with a destination endpoint and authentication settings.
     After creating the webhook, use Add-HPEGLWebhookSubscription to subscribe it to event types.
+    The webhook does not receive any event until at least one event subscription is added.
 
     By default, HPE GreenLake sends an HMAC SHA-256 challenge request to the destination endpoint
     during registration to verify the URL is reachable and correctly configured. Use -SkipVerification
@@ -278,6 +285,18 @@ Function New-HPEGLWebhook {
 
     Creates a webhook with no authentication.
     Use Add-HPEGLWebhookSubscription to subscribe this webhook to event types.
+
+    .EXAMPLE
+    $Secret = ConvertTo-SecureString "my-webhook-secret" -AsPlainText -Force
+    New-HPEGLWebhook -Name "Webhook for platform events" `
+    -Destination "https://hook.eu2.make.com/baea2fa0f8be4d546445c98253392058" `
+    -Secret $Secret `
+    -AuthenticationType "No authentication"
+
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for platform events" -EventType 'Audit log created', 'Expiring subscriptions'
+
+    Complete setup: creates the webhook (step 1), then subscribes it to audit log created and expiring subscriptions events (step 2).
+    A webhook does not receive any event until at least one event subscription is added.
 
     .EXAMPLE
     $Secret = ConvertTo-SecureString "my-webhook-secret" -AsPlainText -Force
@@ -568,7 +587,7 @@ Function Set-HPEGLWebhook {
     Shared secret management: use -Secret to rotate the primary secret and -SecondarySecret to add or
     remove the secondary secret used for zero-downtime rotation. When a secondary secret is present,
     HPE GreenLake signs deliveries with both secrets simultaneously (dualSecret mode). To remove the
-    secondary secret after rotation is complete, use Set-HPEGLWebhook -SecondarySecret (empty string as SecureString).
+    secondary secret after rotation is complete, use Set-HPEGLWebhook -SecondarySecret ([securestring]::new()).
     
     Challenge request management: use -SkipVerification to disable the challenge request handshake
     or -EnableChallengeRequest to re-enable it. These two switches are mutually exclusive.
@@ -590,7 +609,8 @@ Function Set-HPEGLWebhook {
     An optional secondary shared secret used to enable zero-downtime secret rotation (dual-secret mode).
     When provided, HPE GreenLake signs each event delivery with both the primary and secondary secrets
     simultaneously. Once the rotation is complete on the receiving side, remove the secondary secret
-    by calling Set-HPEGLWebhook with -SecondarySecret set to an empty string (converted to SecureString).
+    by calling Set-HPEGLWebhook with -SecondarySecret ([securestring]::new()) (an empty secret).
+    Note: ConvertTo-SecureString "" cannot be used to create an empty secret, as it rejects empty strings.
 
     .PARAMETER SkipVerification
     When specified, disables the challenge request handshake (sets challengeRequestEnabled to false).
@@ -636,6 +656,25 @@ Function Set-HPEGLWebhook {
 
     Adds a secondary shared secret to enable zero-downtime secret rotation.
     Once the receiving endpoint is updated to use the new primary secret, remove the secondary secret.
+
+    .EXAMPLE
+    $NewSecret = ConvertTo-SecureString "new-webhook-secret" -AsPlainText -Force
+
+    # Step 1: GreenLake signs deliveries with both the current secret and the new one
+    Set-HPEGLWebhook -Name "Webhook for audit log events" -SecondarySecret $NewSecret
+
+    # Step 2: update the receiving endpoint to validate deliveries with the new secret
+
+    # Step 3: make the new secret the primary one and remove the secondary secret
+    Set-HPEGLWebhook -Name "Webhook for audit log events" -Secret $NewSecret -SecondarySecret ([securestring]::new())
+
+    Complete zero-downtime rotation of the webhook shared secret. No delivery fails validation during the change,
+    because the endpoint can always validate at least one of the two signatures.
+
+    .EXAMPLE
+    Set-HPEGLWebhook -Name "Webhook for audit log events" -SecondarySecret ([securestring]::new())
+
+    Removes the secondary shared secret from the webhook.
 
     .EXAMPLE
     Set-HPEGLWebhook -Name "Webhook for audit log events" -SkipVerification
@@ -1452,56 +1491,130 @@ Function Get-HPEGLWebhookSubscription {
 Function Add-HPEGLWebhookSubscription {
     <#
     .SYNOPSIS
-    Adds an event subscription to a webhook in the workspace.
+    Adds one or more event subscriptions to a webhook in the workspace.
 
     .DESCRIPTION
-    This Cmdlet subscribes a webhook to an event type, enabling the webhook to receive events of that type.
+    This Cmdlet subscribes a webhook to one or more event types, enabling the webhook to receive events of those types.
     An optional event filter can be specified to limit which events are delivered using OData-style filter expressions.
 
-    Up to 5 event subscriptions can be configured per webhook.
+    Creating a working webhook is a two-step process:
+    1. Create the webhook endpoint with New-HPEGLWebhook.
+    2. Subscribe the webhook to the event types it must receive with Add-HPEGLWebhookSubscription.
+
+    Up to 5 event subscriptions can be configured per webhook. Event types that would exceed this limit, or that are
+    already subscribed, are reported with a 'Warning' status and are not sent.
 
     .PARAMETER WebhookName
     Specifies the name of the webhook to subscribe to the event.
 
     .PARAMETER EventType
-    Specifies the event type to subscribe to. Event types follow the pattern:
-    'com.hpe.greenlake.<api-group>.<version>.<resource>.<event>'
-    The API validates the event type against the catalog of registered event types for your workspace.
-    Only event types supported by the services subscribed in your workspace are accepted.
-    Use the HPE GreenLake event catalog (https://developer.greenlake.hpe.com/docs/greenlake/services) to find available event types for your subscribed services.
-    Confirmed working examples:
-    - 'com.hpe.greenlake.audit-log.v1.logs.created'
-    - 'com.hpe.greenlake.subscriptions.v1.expiring-subscriptions'
+    Specifies one or more event types to subscribe to, either as friendly names or as full event types.
+    Each event type creates its own subscription and returns its own status.
+
+    Friendly names for the two event types currently published by HPE GreenLake (tab completion available):
+    - 'Audit log created'      -> 'com.hpe.greenlake.audit-log.v1.logs.created'
+    - 'Expiring subscriptions' -> 'com.hpe.greenlake.subscriptions.v1.expiring-subscriptions'
+
+    Full event type names can also be entered, so that event types HPE adds later can be used without a module update.
+    Full names follow the pattern 'com.hpe.greenlake.<api-group>.<version>.<resource>.<event>'.
+    HPE GreenLake validates the event type and rejects any type that is not published for your workspace.
+
+    Note: -EventFilter does not create new event types; it only narrows which events of the selected type are delivered.
 
     .PARAMETER EventFilter
     An optional OData-style filter expression to control which events are delivered to the webhook.
+    The filter applies to the properties of the event data (nested properties use '/', e.g. user/username).
     Examples:
-    - "status eq 'active'"
-    - "quantity lt 10"
+    - "quantity lt 10"                                        (expiring subscriptions)
+    - "category eq 'user_management'"                         (audit log created)
+    - "user/username eq 'admin@company.com'"                  (audit log created)
+    - "not contains(description, 'logged')"                   (audit log created)
     Leave blank to receive all events of the specified event type.
+    When several event types are specified, the same filter is applied to each of them.
+
+    Audit log events are very frequent (every sign-in and sign-out is an event), so a filter is recommended.
+    Useful audit log properties: category (e.g. 'user_management'), description (e.g. 'User john@company.com logged out'),
+    user/username and application/id.
 
     .PARAMETER WhatIf
     Shows the raw REST API call that would be made to HPE GreenLake instead of sending the request. This option is useful for understanding the inner workings of the native REST API calls used by the cmdlet.
 
     .EXAMPLE
-    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" `
-    -EventType "com.hpe.greenlake.audit-log.v1.logs.created"
+    $Secret = ConvertTo-SecureString "my-webhook-secret" -AsPlainText -Force
+    New-HPEGLWebhook -Name "Webhook for audit log events" `
+    -Destination "https://hook.eu2.make.com/baea2fa0f8be4d546445c98253392058" `
+    -Secret $Secret `
+    -AuthenticationType "No authentication"
+
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" -EventType 'Audit log created'
+
+    Creates a webhook (step 1), then subscribes it to audit log created events (step 2) so that it starts receiving events.
+
+    .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" -EventType 'Audit log created'
 
     Subscribes the webhook to receive all audit log created events.
 
     .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" `
+    -EventType "com.hpe.greenlake.audit-log.v1.logs.created"
+
+    Same as the previous example, using the full event type.
+
+    .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for platform events" -EventType 'Audit log created', 'Expiring subscriptions'
+
+    Subscribes the webhook to two event types in a single call. One status object is returned per event type.
+
+    .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for platform events" -EventType 'Expiring subscriptions'
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for platform events" -EventType 'Audit log created' -EventFilter "category eq 'user_management'"
+
+    Subscribes the same webhook to two event types with different filters: all expiring subscription events,
+    and only the user management audit log events.
+    Use one call per event type when the filters differ, because -EventFilter applies to every event type of a call.
+
+    .EXAMPLE
     Add-HPEGLWebhookSubscription -WebhookName "Webhook for subscription alerts" `
-    -EventType "com.hpe.greenlake.subscriptions.v1.expiring-subscriptions" `
+    -EventType 'Expiring subscriptions' `
     -EventFilter "quantity lt 10"
 
     Subscribes the webhook to receive expiring subscription events where the subscription quantity is less than 10 (i.e., running low).
+
+    .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" `
+    -EventType 'Audit log created' `
+    -EventFilter "not contains(description, 'logged in') and not contains(description, 'logged out')"
+
+    Subscribes the webhook to audit log events but drops the sign-in and sign-out events, which make up most of the audit log traffic.
+
+    .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" `
+    -EventType 'Audit log created' `
+    -EventFilter "category eq 'user_management' and not contains(description, 'logged')"
+
+    Receives only user management audit events (e.g. user invited or deleted, role assigned or removed), without sign-in and sign-out events.
+
+    .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" `
+    -EventType 'Audit log created' `
+    -EventFilter "user/username eq 'admin@company.com'"
+
+    Receives only the audit events generated by a specific user, for example to monitor a sensitive or shared account.
+
+    .EXAMPLE
+    Add-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" `
+    -EventType 'Audit log created' `
+    -EventFilter "contains(description, 'deleted') or contains(description, 'removed')"
+
+    Receives only audit events describing a deletion or removal, to be alerted of destructive changes in the workspace.
 
     .INPUTS
     None. You cannot pipe objects to this Cmdlet.
 
     .OUTPUTS
     System.Collections.ArrayList
-        A custom status object or array of objects containing the following PsCustomObject keys:
+        A custom status object or array of objects (one per event type) containing the following PsCustomObject keys:
         * Name - Name of the webhook for which the subscription was attempted
         * Status - Status of the operation (Failed for http error return; Complete if successful; Warning if no action is needed)
         * Details - More information about the status
@@ -1517,8 +1630,21 @@ Function Add-HPEGLWebhookSubscription {
         [String]$WebhookName,
 
         [Parameter (Mandatory)]
+        [ArgumentCompleter({
+                param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
+                # Suggestions only: full event type names are still accepted for event types HPE may add later.
+                # Keep in sync with $script:GLWebhookEventTypes (completers do not run in the module scope).
+                $map = [ordered]@{
+                    'Audit log created'      = 'com.hpe.greenlake.audit-log.v1.logs.created'
+                    'Expiring subscriptions' = 'com.hpe.greenlake.subscriptions.v1.expiring-subscriptions'
+                }
+                $word = $wordToComplete.Trim("'`"")
+                $map.GetEnumerator() | Where-Object { $_.Key -like "$word*" } | ForEach-Object {
+                    [System.Management.Automation.CompletionResult]::new("'$($_.Key)'", $_.Key, 'ParameterValue', $_.Value)
+                }
+            })]
         [ValidateNotNullOrEmpty()]
-        [String]$EventType,
+        [String[]]$EventType,
 
         [ValidateNotNullOrEmpty()]
         [String]$EventFilter,
@@ -1534,21 +1660,25 @@ Function Add-HPEGLWebhookSubscription {
         "[{0}] Called from: '{1}'" -f $MyInvocation.InvocationName.ToString().ToUpper(), $Caller | Write-Verbose
 
         $AddSubscriptionStatus = [System.Collections.ArrayList]::new()
+        $MaxSubscriptionsPerWebhook = 5
+
+        # Resolve friendly names to full event types and drop duplicates
+        $ResolvedEventTypes = [System.Collections.ArrayList]::new()
+        foreach ($_EventType in $EventType) {
+            if ($script:GLWebhookEventTypes.Contains($_EventType)) {
+                "[{0}] Event type '{1}' resolved to '{2}'" -f $MyInvocation.InvocationName.ToString().ToUpper(), $_EventType, $script:GLWebhookEventTypes[$_EventType] | Write-Verbose
+                $_EventType = $script:GLWebhookEventTypes[$_EventType]
+            }
+            if ($ResolvedEventTypes -notcontains $_EventType) {
+                [void]$ResolvedEventTypes.Add($_EventType)
+            }
+        }
 
     }
 
     Process {
 
         "[{0}] Bound PS Parameters: `n{1}" -f $MyInvocation.InvocationName.ToString().ToUpper(), ($PSBoundParameters | out-string) | Write-Verbose
-
-        # Build object for the output
-        $objStatus = [pscustomobject]@{
-
-            Name      = $WebhookName
-            Status    = $Null
-            Details   = $Null
-            Exception = $Null
-        }
 
         try {
             $WebhookResource = Get-HPEGLWebhook -Name $WebhookName
@@ -1565,39 +1695,77 @@ Function Add-HPEGLWebhookSubscription {
                 return
             }
 
-            $objStatus.Status = "Warning"
-            $objStatus.Details = "Webhook cannot be found in the workspace!"
-
+            [void] $AddSubscriptionStatus.add([pscustomobject]@{
+                    Name      = $WebhookName
+                    Status    = "Warning"
+                    Details   = "Webhook cannot be found in the workspace!"
+                    Exception = $Null
+                })
+            return
         }
-        else {
 
-            $WebhookResourceUri = $WebhookResource.resourceUri
+        $WebhookResourceUri = $WebhookResource.resourceUri
 
-            # Check if a subscription for this event type already exists
-            try {
-                $ExistingSubscriptions = Get-HPEGLWebhookSubscription -WebhookName $WebhookName
+        try {
+            $ExistingSubscriptions = @(Get-HPEGLWebhookSubscription -WebhookName $WebhookName)
+        }
+        catch {
+            $PSCmdlet.ThrowTerminatingError($_)
+        }
+
+        $SubscriptionCount = $ExistingSubscriptions.Count
+        $Uri = Get-GLSubscriptionsUri
+
+        foreach ($_EventType in $ResolvedEventTypes) {
+
+            $objStatus = [pscustomobject]@{
+                Name      = $WebhookName
+                Status    = $Null
+                Details   = $Null
+                Exception = $Null
             }
-            catch {
-                $PSCmdlet.ThrowTerminatingError($_)
-            }
 
-            $DuplicateSubscription = $ExistingSubscriptions | Where-Object { $_.eventType -ieq $EventType }
+            $_ExistingSubscription = $ExistingSubscriptions | Where-Object { $_.eventType -ieq $_EventType } | Select-Object -First 1
 
-            if ($DuplicateSubscription) {
+            if ($_ExistingSubscription) {
+
+                $_ExistingFilter = "$($_ExistingSubscription.eventFilter)"
+
+                if ($_ExistingFilter -eq "$EventFilter") {
+                    $ErrorMessage = "A subscription for event type '$_EventType' already exists on this webhook! No action needed."
+                }
+                else {
+                    # Same event type with a different filter: the requested filter is NOT applied
+                    $_ExistingFilterText = if ($_ExistingFilter) { "filter `"$_ExistingFilter`"" } else { "no filter" }
+                    $ErrorMessage = "A subscription for event type '$_EventType' already exists on this webhook with $_ExistingFilterText, so the requested filter was not applied! To change the filter, remove the subscription with Remove-HPEGLWebhookSubscription, then add it again."
+                }
+                "[{0}] {1}" -f $MyInvocation.InvocationName.ToString().ToUpper(), $ErrorMessage | Write-Verbose
 
                 if ($WhatIf) {
-                    Write-Warning "Webhook '$WebhookName': A subscription for event type '$EventType' already exists! No action needed. Cannot display API request."
-                    return
+                    Write-Warning "Webhook '$WebhookName': $ErrorMessage Cannot display API request."
+                    continue
                 }
 
                 $objStatus.Status = "Warning"
-                $objStatus.Details = "A subscription for event type '$EventType' already exists on this webhook! No action needed."
+                $objStatus.Details = $ErrorMessage
+            }
+            elseif ($SubscriptionCount -ge $MaxSubscriptionsPerWebhook) {
 
+                $ErrorMessage = "Cannot subscribe to event type '$_EventType': the webhook already has the maximum of $MaxSubscriptionsPerWebhook event subscriptions!"
+                "[{0}] {1}" -f $MyInvocation.InvocationName.ToString().ToUpper(), $ErrorMessage | Write-Verbose
+
+                if ($WhatIf) {
+                    Write-Warning "Webhook '$WebhookName': $ErrorMessage Cannot display API request."
+                    continue
+                }
+
+                $objStatus.Status = "Warning"
+                $objStatus.Details = $ErrorMessage
             }
             else {
 
                 $payloadObj = @{
-                    eventType = $EventType
+                    eventType = $_EventType
                     webhook   = @{ resourceUri = $WebhookResourceUri }
                 }
 
@@ -1607,34 +1775,34 @@ Function Add-HPEGLWebhookSubscription {
 
                 $payload = ConvertTo-Json @($payloadObj) -Depth 5
 
-                $Uri = Get-GLSubscriptionsUri
-
                 try {
                     $Response = Invoke-HPEGLWebRequest -Uri $Uri -Method POST -Body $payload -WhatIfBoolean $WhatIf -Verbose:$VerbosePreference
+
+                    # Count it even with -WhatIf so the subscription limit is previewed accurately
+                    $SubscriptionCount++
 
                     if (-not $WhatIf) {
 
                         "[{0}] Subscription creation raw response: `n{1}" -f $MyInvocation.InvocationName.ToString().ToUpper(), $Response | Write-Verbose
 
-                        "[{0}] Subscription for event type '{1}' successfully added to webhook '{2}'" -f $MyInvocation.InvocationName.ToString().ToUpper(), $EventType, $WebhookName | Write-Verbose
+                        "[{0}] Subscription for event type '{1}' successfully added to webhook '{2}'" -f $MyInvocation.InvocationName.ToString().ToUpper(), $_EventType, $WebhookName | Write-Verbose
 
                         $objStatus.Status = "Complete"
-                        $objStatus.Details = "Subscription for event type '$EventType' successfully added to the webhook."
-
+                        $objStatus.Details = "Subscription for event type '$_EventType' successfully added to the webhook."
                     }
                 }
                 catch {
 
                     if (-not $WhatIf) {
                         $objStatus.Status = "Failed"
-                        $objStatus.Details = if ($_.Exception.Message) { $_.Exception.Message } else { "Subscription cannot be created!" }
+                        $objStatus.Details = if ($_.Exception.Message) { $_.Exception.Message } else { "Subscription for event type '$_EventType' cannot be created!" }
                         $objStatus.Exception = $Global:HPECOMInvokeReturnData
                     }
                 }
             }
-        }
 
-        if (-not $WhatIf) { [void] $AddSubscriptionStatus.add($objStatus) }
+            if (-not $WhatIf) { [void] $AddSubscriptionStatus.add($objStatus) }
+        }
 
     }
 
@@ -1652,26 +1820,32 @@ Function Add-HPEGLWebhookSubscription {
 Function Remove-HPEGLWebhookSubscription {
     <#
     .SYNOPSIS
-    Removes an event subscription from a webhook in the workspace.
+    Removes event subscriptions from a webhook in the workspace.
 
     .DESCRIPTION
-    This Cmdlet removes an event type subscription from a webhook.
+    This Cmdlet removes one or more event type subscriptions from a webhook.
     If no EventType is specified, all subscriptions for the webhook are removed.
 
     .PARAMETER WebhookName
     Specifies the name of the webhook from which to remove the subscription.
 
     .PARAMETER EventType
-    Specifies the event type subscription to remove. Event types follow the pattern:
-    'com.hpe.greenlake.<api-group>.<version>.<resource>.<event>'
+    Specifies one or more event type subscriptions to remove, either as friendly names or as full event types.
+    One status object is returned per event type.
+
+    Friendly names for the two event types currently published by HPE GreenLake:
+    - 'Audit log created'      -> 'com.hpe.greenlake.audit-log.v1.logs.created'
+    - 'Expiring subscriptions' -> 'com.hpe.greenlake.subscriptions.v1.expiring-subscriptions'
+
+    Full event type names can also be entered, so that event types HPE adds later can be used without a module update.
+    Tab completion lists the event types subscribed on the webhook specified by -WebhookName.
     If not provided, all subscriptions for the webhook are removed.
 
     .PARAMETER WhatIf
     Shows the raw REST API call that would be made to HPE GreenLake instead of sending the request. This option is useful for understanding the inner workings of the native REST API calls used by the cmdlet.
 
     .EXAMPLE
-    Remove-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" `
-    -EventType "com.hpe.greenlake.audit-log.v1.logs.created"
+    Remove-HPEGLWebhookSubscription -WebhookName "Webhook for audit log events" -EventType 'Audit log created'
 
     Removes the audit log subscription from the webhook named 'Webhook for audit log events'.
 
@@ -1715,8 +1889,32 @@ Function Remove-HPEGLWebhookSubscription {
         [ValidateNotNullOrEmpty()]
         [String]$WebhookName,
 
+        [ArgumentCompleter({
+                param($commandName, $parameterName, $wordToComplete, $commandAst, $fakeBoundParameters)
+                try {
+                    if ($fakeBoundParameters.ContainsKey('WebhookName')) {
+                        $word = $wordToComplete.Trim("'`"")
+                        # Keep in sync with $script:GLWebhookEventTypes (completers do not run in the module scope).
+                        $map = [ordered]@{
+                            'Audit log created'      = 'com.hpe.greenlake.audit-log.v1.logs.created'
+                            'Expiring subscriptions' = 'com.hpe.greenlake.subscriptions.v1.expiring-subscriptions'
+                        }
+                        $eventTypes = (Get-HPEGLWebhookSubscription -WebhookName $fakeBoundParameters['WebhookName'] -Verbose:$false -ErrorAction SilentlyContinue).eventType | Sort-Object -Unique
+                        foreach ($eventType in $eventTypes) {
+                            # Prefer the friendly name when one exists for the subscribed event type
+                            $friendlyName = $map.GetEnumerator() | Where-Object Value -eq $eventType | Select-Object -First 1 -ExpandProperty Key
+                            $name = if ($friendlyName) { $friendlyName } else { $eventType }
+                            if ($name -like "$word*") {
+                                $completionText = if ($name -match '\s') { "'$name'" } else { $name }
+                                [System.Management.Automation.CompletionResult]::new($completionText, $name, 'ParameterValue', $eventType)
+                            }
+                        }
+                    }
+                }
+                catch { @() }
+            })]
         [ValidateNotNullOrEmpty()]
-        [String]$EventType,
+        [String[]]$EventType,
 
         [Switch]$WhatIf
 
@@ -1730,73 +1928,94 @@ Function Remove-HPEGLWebhookSubscription {
 
         $RemoveSubscriptionStatus = [System.Collections.ArrayList]::new()
 
+        # Resolve friendly names to full event types and drop duplicates
+        $ResolvedEventTypes = [System.Collections.ArrayList]::new()
+        foreach ($_EventType in $EventType) {
+            if ($script:GLWebhookEventTypes.Contains($_EventType)) {
+                "[{0}] Event type '{1}' resolved to '{2}'" -f $MyInvocation.InvocationName.ToString().ToUpper(), $_EventType, $script:GLWebhookEventTypes[$_EventType] | Write-Verbose
+                $_EventType = $script:GLWebhookEventTypes[$_EventType]
+            }
+            if ($ResolvedEventTypes -notcontains $_EventType) {
+                [void]$ResolvedEventTypes.Add($_EventType)
+            }
+        }
+
     }
 
     Process {
 
         "[{0}] Bound PS Parameters: `n{1}" -f $MyInvocation.InvocationName.ToString().ToUpper(), ($PSBoundParameters | out-string) | Write-Verbose
 
-        # Build object for the output
-        $objStatus = [pscustomobject]@{
-
-            Name      = $WebhookName
-            Status    = $Null
-            Details   = $Null
-            Exception = $Null
-        }
-
         try {
-            $Subscriptions = Get-HPEGLWebhookSubscription -WebhookName $WebhookName
+            $AllSubscriptions = @(Get-HPEGLWebhookSubscription -WebhookName $WebhookName)
         }
         catch {
             $PSCmdlet.ThrowTerminatingError($_)
         }
 
-        if ($EventType) {
-            $Subscriptions = @($Subscriptions | Where-Object { $_.eventType -ieq $EventType })
-        }
-
-        if (-not $Subscriptions -or $Subscriptions.Count -eq 0) {
-
-            $msgPart = if ($EventType) { "for event type '$EventType'" } else { "(any)" }
-
-            if ($WhatIf) {
-                Write-Warning "Webhook '$WebhookName': No subscription $msgPart found in the workspace! Cannot display API request."
-                return
+        # One target per requested event type, or a single target covering all subscriptions of the webhook
+        if ($ResolvedEventTypes.Count -gt 0) {
+            $Targets = foreach ($_EventType in $ResolvedEventTypes) {
+                [pscustomobject]@{ EventType = $_EventType; Subscriptions = @($AllSubscriptions | Where-Object { $_.eventType -ieq $_EventType }) }
             }
-
-            $objStatus.Status = "Warning"
-            $objStatus.Details = "No subscription $msgPart found for this webhook."
-
         }
         else {
-
-            foreach ($Subscription in $Subscriptions) {
-
-                $SubscriptionUri = (Get-GLSubscriptionsUri) + "?id=" + $Subscription.id
-
-                try {
-                    Invoke-HPEGLWebRequest -Uri $SubscriptionUri -Method DELETE -WhatIfBoolean $WhatIf -Verbose:$VerbosePreference | Out-Null
-                }
-                catch {
-
-                    if (-not $WhatIf) {
-                        $objStatus.Status = "Failed"
-                        $objStatus.Details = if ($_.Exception.Message) { $_.Exception.Message } else { "Subscription '$($Subscription.eventType)' cannot be removed!" }
-                        $objStatus.Exception = $Global:HPECOMInvokeReturnData
-                    }
-                }
-            }
-
-            if (-not $WhatIf -and (-not $objStatus.Status)) {
-                $removedMsg = if ($EventType) { "Subscription for event type '$EventType' successfully removed." } else { "$($Subscriptions.Count) subscription(s) successfully removed." }
-                $objStatus.Status = "Complete"
-                $objStatus.Details = $removedMsg
-                "[{0}] {1}" -f $MyInvocation.InvocationName.ToString().ToUpper(), $removedMsg | Write-Verbose
-            }
+            $Targets = @([pscustomobject]@{ EventType = $Null; Subscriptions = $AllSubscriptions })
         }
 
-        if (-not $WhatIf) { [void] $RemoveSubscriptionStatus.add($objStatus) }
+        foreach ($Target in $Targets) {
+
+            $objStatus = [pscustomobject]@{
+                Name      = $WebhookName
+                Status    = $Null
+                Details   = $Null
+                Exception = $Null
+            }
+
+            $_EventType = $Target.EventType
+            $Subscriptions = $Target.Subscriptions
+
+            if ($Subscriptions.Count -eq 0) {
+
+                $msgPart = if ($_EventType) { "for event type '$_EventType'" } else { "(any)" }
+
+                if ($WhatIf) {
+                    Write-Warning "Webhook '$WebhookName': No subscription $msgPart found in the workspace! Cannot display API request."
+                    continue
+                }
+
+                $objStatus.Status = "Warning"
+                $objStatus.Details = "No subscription $msgPart found for this webhook."
+            }
+            else {
+
+                foreach ($Subscription in $Subscriptions) {
+
+                    $SubscriptionUri = (Get-GLSubscriptionsUri) + "?id=" + $Subscription.id
+
+                    try {
+                        Invoke-HPEGLWebRequest -Uri $SubscriptionUri -Method DELETE -WhatIfBoolean $WhatIf -Verbose:$VerbosePreference | Out-Null
+                    }
+                    catch {
+
+                        if (-not $WhatIf) {
+                            $objStatus.Status = "Failed"
+                            $objStatus.Details = if ($_.Exception.Message) { $_.Exception.Message } else { "Subscription '$($Subscription.eventType)' cannot be removed!" }
+                            $objStatus.Exception = $Global:HPECOMInvokeReturnData
+                        }
+                    }
+                }
+
+                if (-not $WhatIf -and (-not $objStatus.Status)) {
+                    $removedMsg = if ($_EventType) { "Subscription for event type '$_EventType' successfully removed." } else { "$($Subscriptions.Count) subscription(s) successfully removed." }
+                    $objStatus.Status = "Complete"
+                    $objStatus.Details = $removedMsg
+                    "[{0}] {1}" -f $MyInvocation.InvocationName.ToString().ToUpper(), $removedMsg | Write-Verbose
+                }
+            }
+
+            if (-not $WhatIf) { [void] $RemoveSubscriptionStatus.add($objStatus) }
+        }
 
     }
 
@@ -2236,10 +2455,10 @@ Export-ModuleMember -Function 'Get-HPEGLWebhook', 'New-HPEGLWebhook', 'Set-HPEGL
 
 
 # SIG # Begin signature block
-# MIIn2gYJKoZIhvcNAQcCoIInyzCCJ8cCAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# MIIqPwYJKoZIhvcNAQcCoIIqMDCCKiwCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAZUgn/ifZ21aTZ
-# A4BsBR7H9LsV/5WuMcok3ZvxdmWlEKCCDIMwggYaMIIEAqADAgECAhBiHW0MUgGe
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCGnOtBDZosQ4n2
+# ksiqAKzsH4R5Hl+YOPBqG9GvIudCD6CCDIMwggYaMIIEAqADAgECAhBiHW0MUgGe
 # O5B5FSCJIRwKMA0GCSqGSIb3DQEBDAUAMFYxCzAJBgNVBAYTAkdCMRgwFgYDVQQK
 # Ew9TZWN0aWdvIExpbWl0ZWQxLTArBgNVBAMTJFNlY3RpZ28gUHVibGljIENvZGUg
 # U2lnbmluZyBSb290IFI0NjAeFw0yMTAzMjIwMDAwMDBaFw0zNjAzMjEyMzU5NTla
@@ -2306,147 +2525,160 @@ Export-ModuleMember -Function 'Get-HPEGLWebhook', 'New-HPEGLWebhook', 'Set-HPEGL
 # v5XxUmVxmb85tDJkd7QfqHo2z1T2NYMkvXUcSClYRuVxxC/frpqcrxS9O9xEv65B
 # oUztAJSXsTdfpUjWeNOnhq8lrwa2XAD3fbagNF6ElsBiNDSbwHCG/iY4kAyaVpbA
 # Ytaa6TfzdI/I0EaCX5xYRW56ccI2AnbaEVKz9gVjzi8hBLALlRhrs1uMFtPjnZ+o
-# A+rbZZyGZkz3xbUYKTGCGq0wghqpAgEBMGkwVDELMAkGA1UEBhMCR0IxGDAWBgNV
+# A+rbZZyGZkz3xbUYKTGCHRIwgh0OAgEBMGkwVDELMAkGA1UEBhMCR0IxGDAWBgNV
 # BAoTD1NlY3RpZ28gTGltaXRlZDErMCkGA1UEAxMiU2VjdGlnbyBQdWJsaWMgQ29k
 # ZSBTaWduaW5nIENBIFIzNgIRAMgx4fswkMFDciVfUuoKqr0wDQYJYIZIAWUDBAIB
 # BQCgfDAQBgorBgEEAYI3AgEMMQIwADAZBgkqhkiG9w0BCQMxDAYKKwYBBAGCNwIB
 # BDAcBgorBgEEAYI3AgELMQ4wDAYKKwYBBAGCNwIBFTAvBgkqhkiG9w0BCQQxIgQg
-# +BhFboXenYJ6mnI1mobg+0JDadCbqOoiln6MEIq93McwDQYJKoZIhvcNAQEBBQAE
-# ggIA08I/8YxsgFvGJzByqZXp6qWJw4AoyfPVhUFJ2fVxXgVjNcEZknNIptENI+Go
-# bPAYJoOzbKDwL8YBk2oSb9UWjnHKXchjZai12LOob05WriN6loiGGc7aWq7xZhjG
-# kk/NGu4VUI71ZocqTk5kQQbEaf1ZrirEmNW94wocC49u8gpfvf6qQjPZeAPOpMhJ
-# TVGJqXjC61ib3X+CAEkOBt3mmB+B2KMddfm0QxZvXdDIwuY+stxVu4r4TqMxIB/q
-# s1E3OM4ftu3fVDI+wp+XyMKOrdwf0jvnIpOZ1zAjj2kLe6hatYWSz1UsEw1QM+qL
-# dGhjK3xlxwtOnir/gGGaFOQar/jIZVhWJORh7V4Fzqon1gPzwgwmVx6RGMMDdEWA
-# f+MLYbWyMs6Lvf0nUNReD2qlN+5wFlvWPv/Ncj+j8L/x+UiAoA1KsOIIjfe3KfDE
-# ddyZD2vYytMWG7m+hrl5r8/OUeF5p8Qw+9dCPIWlBSwJ+Ctqy7F8yD/7bWBaVP6G
-# AFeoKkCMV+lWRlF+Zucvnb+mDB5zjBWY2SeazHA/bj1ZbEOsu+/oy3c02YJQzuHU
-# B/9VT7TeASYGzZBx1J71EY0j4lKq5gOhcRXeS6tTee174GA8xsv65yg+38nyQFsb
-# tJv3XLdBexJGr8ZeGWtUwQnugA6b4qalOQCxR4REZGM+8XehgheXMIIXkwYKKwYB
-# BAGCNwMDATGCF4Mwghd/BgkqhkiG9w0BBwKgghdwMIIXbAIBAzEPMA0GCWCGSAFl
-# AwQCAgUAMIGHBgsqhkiG9w0BCRABBKB4BHYwdAIBAQYJYIZIAYb9bAcBMEEwDQYJ
-# YIZIAWUDBAICBQAEMEqmcqMZgTPo/oe+Q8XJFk6DTJOSLDDB0+C3Bl5uljamZi7Q
-# +yLrjTFMuOqRoBPSDwIQI2xsCViaauyJox4dU/jImxgPMjAyNjExMDQwODI3MDda
-# oIITOjCCBu0wggTVoAMCAQICEA4euzIrXIp1PhI/Ic7Q8tkwDQYJKoZIhvcNAQEM
-# BQAwaTELMAkGA1UEBhMCVVMxFzAVBgNVBAoTDkRpZ2lDZXJ0LCBJbmMuMUEwPwYD
-# VQQDEzhEaWdpQ2VydCBUcnVzdGVkIEc0IFRpbWVTdGFtcGluZyBSU0E0MDk2IFNI
-# QTI1NiAyMDI1IENBMTAeFw0yNjA4MDUwMDAwMDBaFw0zNzExMDQyMzU5NTlaMGMx
-# CzAJBgNVBAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjE7MDkGA1UEAxMy
-# RGlnaUNlcnQgU0hBMzg0IFJTQTQwOTYgVGltZXN0YW1wIFJlc3BvbmRlciAyMDI2
-# IDEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDGzb2TVObgnNpRsbsm
-# C4sUxF6ibiz7n2oKTHqpIcDpFLue7BsPlDPjLxlp0a8qe6LqReZneD2FUX0fpWg3
-# QFscsFDtCz4JZJ2YephpY0c50LM0KUwUQVNXwDJs5MI8T/HFS41bSefLLKWSVY/p
-# +ZTN6K0mPstoOpxlrWflIrIKqv7DDIS4BYL3YT71oqYz1kfbpw6TeOVzol27pLfz
-# PzHfuoP6nXkaZHz+3tbu7HaoiyyqbuNrNJu6mdUPyPmUPpzIKudi0Ye6i7tsfdzn
-# 0VtFIw6gvSwNnPTUnztvWrvpD8rqNS4q7tQKXuBBuMlSYtoa4j/k2FRk7xWlkMq6
-# WnIeNXbmFjGxYMwrk5PZSzowcWPm90ElKd3R+Fd6qroBUGnzLhqgNthg+sRidN1O
-# Ub7uH1ZxcjTIwdQ+14hnGpMmDDHdmTMvaSZ3p5C+ebogrCn+xDV35N4wign/Aynt
-# //1acKG7MQ29bmPgtQWRhXM2uOVciCyDETdFCdGhtK1rK4zYE2n8+Cws8PAnsBCK
-# 5IKRgvmKS4LOq3CT4OU7TOcCQcR+XFTvuu+N61wLqToKG9z48uLFc0h5I9HwEkCE
-# s71ERUvOXIjRWqJaI9K8G4B0sPi56WolBXnbRrOr4GMV9w2Sce1ByYxg5Go9J4E4
-# WWRb2kwO+aclHZbGXnGmzidBSwIDAQABo4IBlTCCAZEwDAYDVR0TAQH/BAIwADAd
-# BgNVHQ4EFgQUi29SldV7kStiCZ9aQQeHUAshjJIwHwYDVR0jBBgwFoAU729TSunk
-# Bnx6yuKQVvYv1Ensy04wDgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsG
-# AQUFBwMIMIGVBggrBgEFBQcBAQSBiDCBhTAkBggrBgEFBQcwAYYYaHR0cDovL29j
-# c3AuZGlnaWNlcnQuY29tMF0GCCsGAQUFBzAChlFodHRwOi8vY2FjZXJ0cy5kaWdp
-# Y2VydC5jb20vRGlnaUNlcnRUcnVzdGVkRzRUaW1lU3RhbXBpbmdSU0E0MDk2U0hB
-# MjU2MjAyNUNBMS5jcnQwXwYDVR0fBFgwVjBUoFKgUIZOaHR0cDovL2NybDMuZGln
-# aWNlcnQuY29tL0RpZ2lDZXJ0VHJ1c3RlZEc0VGltZVN0YW1waW5nUlNBNDA5NlNI
-# QTI1NjIwMjVDQTEuY3JsMCAGA1UdIAQZMBcwCAYGZ4EMAQQCMAsGCWCGSAGG/WwH
-# ATANBgkqhkiG9w0BAQwFAAOCAgEAILS9cQL2Fnk9lQBRBz8qK80fw7XgvGb5p6hz
-# dPj3GsqTDX7T/iRRFFRyRAQIc1bkAzHq8C+ZFwsDFCE8KQWiSU9fFM1WGr6hzIh1
-# O3LqncMeU+heFY45F18If1YcU9JOmRURy4Sdr+s6rkwYd38Hxvy1b1XIwE5grqjI
-# zfD9k6k87M4l3q4uwSDwAo+HTiHpUHCqzFxSFHDLqKC0A6nGQL1nvUDhxslTRXP7
-# hnXjcLzRAhsSsV06G9vH+uC9L/Rz1eZmDnRDcMBOTVhjZQnI2/88M4ZnqmHKNG6y
-# cpu918rBdF4rUahg3HI5uJeYtIq6Zw/b07RCAE/ceO3iH94OqGYngGAVhSy66qI/
-# rOHLQq+T/UNdLez4LBvzMTsbLvdz1jzrLtuIVAqJC1sS9k1tf/cHtRRtSuSKbJly
-# ud2ayy6ax3CZVHi5ArpYlRt3/mIrYu+BikzOsXeMtXv4tDrCWY/ymBdEZZPz0OZC
-# cnIdYXJ2ak8y46jAS+HQOY1mAG0koHd9LrO7GvhOVvIMtOpgfpE7/7Qb5afMMh4f
-# Ayx22mFrNhFaH/1LsNsyBR6LSrtRZnm9K9Jo013PjWkZWBIZO09olBU6m/ZuV4bA
-# RRbSHyzL9YlD4GcEy9mgZq9dglj7HyIkvemPuEFe8tnHA6TSK0WBksSRQz54AfR8
-# kRFAXCAwgga0MIIEnKADAgECAhANx6xXBf8hmS5AQyIMOkmGMA0GCSqGSIb3DQEB
-# CwUAMGIxCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNV
-# BAsTEHd3dy5kaWdpY2VydC5jb20xITAfBgNVBAMTGERpZ2lDZXJ0IFRydXN0ZWQg
-# Um9vdCBHNDAeFw0yNTA1MDcwMDAwMDBaFw0zODAxMTQyMzU5NTlaMGkxCzAJBgNV
-# BAYTAlVTMRcwFQYDVQQKEw5EaWdpQ2VydCwgSW5jLjFBMD8GA1UEAxM4RGlnaUNl
-# cnQgVHJ1c3RlZCBHNCBUaW1lU3RhbXBpbmcgUlNBNDA5NiBTSEEyNTYgMjAyNSBD
-# QTEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC0eDHTCphBcr48RsAc
-# rHXbo0ZodLRRF51NrY0NlLWZloMsVO1DahGPNRcybEKq+RuwOnPhof6pvF4uGjwj
-# qNjfEvUi6wuim5bap+0lgloM2zX4kftn5B1IpYzTqpyFQ/4Bt0mAxAHeHYNnQxqX
-# mRinvuNgxVBdJkf77S2uPoCj7GH8BLuxBG5AvftBdsOECS1UkxBvMgEdgkFiDNYi
-# OTx4OtiFcMSkqTtF2hfQz3zQSku2Ws3IfDReb6e3mmdglTcaarps0wjUjsZvkgFk
-# riK9tUKJm/s80FiocSk1VYLZlDwFt+cVFBURJg6zMUjZa/zbCclF83bRVFLeGkuA
-# hHiGPMvSGmhgaTzVyhYn4p0+8y9oHRaQT/aofEnS5xLrfxnGpTXiUOeSLsJygoLP
-# p66bkDX1ZlAeSpQl92QOMeRxykvq6gbylsXQskBBBnGy3tW/AMOMCZIVNSaz7BX8
-# VtYGqLt9MmeOreGPRdtBx3yGOP+rx3rKWDEJlIqLXvJWnY0v5ydPpOjL6s36czwz
-# sucuoKs7Yk/ehb//Wx+5kMqIMRvUBDx6z1ev+7psNOdgJMoiwOrUG2ZdSoQbU2rM
-# kpLiQ6bGRinZbI4OLu9BMIFm1UUl9VnePs6BaaeEWvjJSjNm2qA+sdFUeEY0qVjP
-# KOWug/G6X5uAiynM7Bu2ayBjUwIDAQABo4IBXTCCAVkwEgYDVR0TAQH/BAgwBgEB
-# /wIBADAdBgNVHQ4EFgQU729TSunkBnx6yuKQVvYv1Ensy04wHwYDVR0jBBgwFoAU
-# 7NfjgtJxXWRM3y5nP+e6mK4cD08wDgYDVR0PAQH/BAQDAgGGMBMGA1UdJQQMMAoG
-# CCsGAQUFBwMIMHcGCCsGAQUFBwEBBGswaTAkBggrBgEFBQcwAYYYaHR0cDovL29j
-# c3AuZGlnaWNlcnQuY29tMEEGCCsGAQUFBzAChjVodHRwOi8vY2FjZXJ0cy5kaWdp
-# Y2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9vdEc0LmNydDBDBgNVHR8EPDA6MDig
-# NqA0hjJodHRwOi8vY3JsMy5kaWdpY2VydC5jb20vRGlnaUNlcnRUcnVzdGVkUm9v
-# dEc0LmNybDAgBgNVHSAEGTAXMAgGBmeBDAEEAjALBglghkgBhv1sBwEwDQYJKoZI
-# hvcNAQELBQADggIBABfO+xaAHP4HPRF2cTC9vgvItTSmf83Qh8WIGjB/T8ObXAZz
-# 8OjuhUxjaaFdleMM0lBryPTQM2qEJPe36zwbSI/mS83afsl3YTj+IQhQE7jU/kXj
-# jytJgnn0hvrV6hqWGd3rLAUt6vJy9lMDPjTLxLgXf9r5nWMQwr8Myb9rEVKChHyf
-# pzee5kH0F8HABBgr0UdqirZ7bowe9Vj2AIMD8liyrukZ2iA/wdG2th9y1IsA0QF8
-# dTXqvcnTmpfeQh35k5zOCPmSNq1UH410ANVko43+Cdmu4y81hjajV/gxdEkMx1NK
-# U4uHQcKfZxAvBAKqMVuqte69M9J6A47OvgRaPs+2ykgcGV00TYr2Lr3ty9qIijan
-# rUR3anzEwlvzZiiyfTPjLbnFRsjsYg39OlV8cipDoq7+qNNjqFzeGxcytL5TTLL4
-# ZaoBdqbhOhZ3ZRDUphPvSRmMThi0vw9vODRzW6AxnJll38F0cuJG7uEBYTptMSbh
-# dhGQDpOXgpIUsWTjd6xpR6oaQf/DJbg3s6KCLPAlZ66RzIg9sC+NJpud/v4+7RWs
-# WCiKi9EOLLHfMR2ZyJ/+xhCx9yHbxtl5TPau1j/1MIDpMPx0LckTetiSuEtQvLsN
-# z3Qbp7wGWqbIiOWCnb5WqxL3/BAPvIXKUjPSxyZsq8WhbaM2tszWkPZPubdcMIIF
-# jTCCBHWgAwIBAgIQDpsYjvnQLefv21DiCEAYWjANBgkqhkiG9w0BAQwFADBlMQsw
-# CQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cu
-# ZGlnaWNlcnQuY29tMSQwIgYDVQQDExtEaWdpQ2VydCBBc3N1cmVkIElEIFJvb3Qg
-# Q0EwHhcNMjIwODAxMDAwMDAwWhcNMzExMTA5MjM1OTU5WjBiMQswCQYDVQQGEwJV
-# UzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQu
-# Y29tMSEwHwYDVQQDExhEaWdpQ2VydCBUcnVzdGVkIFJvb3QgRzQwggIiMA0GCSqG
-# SIb3DQEBAQUAA4ICDwAwggIKAoICAQC/5pBzaN675F1KPDAiMGkz7MKnJS7JIT3y
-# ithZwuEppz1Yq3aaza57G4QNxDAf8xukOBbrVsaXbR2rsnnyyhHS5F/WBTxSD1If
-# xp4VpX6+n6lXFllVcq9ok3DCsrp1mWpzMpTREEQQLt+C8weE5nQ7bXHiLQwb7iDV
-# ySAdYyktzuxeTsiT+CFhmzTrBcZe7FsavOvJz82sNEBfsXpm7nfISKhmV1efVFiO
-# DCu3T6cw2Vbuyntd463JT17lNecxy9qTXtyOj4DatpGYQJB5w3jHtrHEtWoYOAMQ
-# jdjUN6QuBX2I9YI+EJFwq1WCQTLX2wRzKm6RAXwhTNS8rhsDdV14Ztk6MUSaM0C/
-# CNdaSaTC5qmgZ92kJ7yhTzm1EVgX9yRcRo9k98FpiHaYdj1ZXUJ2h4mXaXpI8OCi
-# EhtmmnTK3kse5w5jrubU75KSOp493ADkRSWJtppEGSt+wJS00mFt6zPZxd9LBADM
-# fRyVw4/3IbKyEbe7f/LVjHAsQWCqsWMYRJUadmJ+9oCw++hkpjPRiQfhvbfmQ6QY
-# uKZ3AeEPlAwhHbJUKSWJbOUOUlFHdL4mrLZBdd56rF+NP8m800ERElvlEFDrMcXK
-# chYiCd98THU/Y+whX8QgUWtvsauGi0/C1kVfnSD8oR7FwI+isX4KJpn15GkvmB0t
-# 9dmpsh3lGwIDAQABo4IBOjCCATYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQU
-# 7NfjgtJxXWRM3y5nP+e6mK4cD08wHwYDVR0jBBgwFoAUReuir/SSy4IxLVGLp6ch
-# nfNtyA8wDgYDVR0PAQH/BAQDAgGGMHkGCCsGAQUFBwEBBG0wazAkBggrBgEFBQcw
-# AYYYaHR0cDovL29jc3AuZGlnaWNlcnQuY29tMEMGCCsGAQUFBzAChjdodHRwOi8v
-# Y2FjZXJ0cy5kaWdpY2VydC5jb20vRGlnaUNlcnRBc3N1cmVkSURSb290Q0EuY3J0
-# MEUGA1UdHwQ+MDwwOqA4oDaGNGh0dHA6Ly9jcmwzLmRpZ2ljZXJ0LmNvbS9EaWdp
-# Q2VydEFzc3VyZWRJRFJvb3RDQS5jcmwwEQYDVR0gBAowCDAGBgRVHSAAMA0GCSqG
-# SIb3DQEBDAUAA4IBAQBwoL9DXFXnOF+go3QbPbYW1/e/Vwe9mqyhhyzshV6pGrsi
-# +IcaaVQi7aSId229GhT0E0p6Ly23OO/0/4C5+KH38nLeJLxSA8hO0Cre+i1Wz/n0
-# 96wwepqLsl7Uz9FDRJtDIeuWcqFItJnLnU+nBgMTdydE1Od/6Fmo8L8vC6bp8jQ8
-# 7PcDx4eo0kxAGTVGamlUsLihVo7spNU96LHc/RzY9HdaXFSMb++hUD38dglohJ9v
-# ytsgjTVgHAIDyyCwrFigDkBjxZgiwbJZ9VVrzyerbHbObyMt9H5xaiNrIv8SuFQt
-# J37YOtnwtoeW/VvRXKwYw02fc7cBqZ9Xql4o4rmUMYIDjDCCA4gCAQEwfTBpMQsw
-# CQYDVQQGEwJVUzEXMBUGA1UEChMORGlnaUNlcnQsIEluYy4xQTA/BgNVBAMTOERp
-# Z2lDZXJ0IFRydXN0ZWQgRzQgVGltZVN0YW1waW5nIFJTQTQwOTYgU0hBMjU2IDIw
-# MjUgQ0ExAhAOHrsyK1yKdT4SPyHO0PLZMA0GCWCGSAFlAwQCAgUAoIHhMBoGCSqG
-# SIb3DQEJAzENBgsqhkiG9w0BCRABBDAcBgkqhkiG9w0BCQUxDxcNMjYxMTA0MDgy
-# NzA3WjArBgsqhkiG9w0BCRACDDEcMBowGDAWBBTpqKcjtIUE9eDhQ4tnPs6HzyxQ
-# mzA3BgsqhkiG9w0BCRACLzEoMCYwJDAiBCBxHdd7HC5xsmHXVY1pnAB3yX0SAzCa
-# YI7cEFY0wVBQezA/BgkqhkiG9w0BCQQxMgQwca6uCpDJkDotkPAFxFr6n5OnK7vv
-# bjmEkQkMfXsTqBFdpD21aLqOU+9UN5epx8ugMA0GCSqGSIb3DQEBAQUABIICAKL0
-# o8DikWl671/SZb4G8b3UKoQuNf18VFMpad/YV9ImXCxcStfNT9vArpHp3WRW6zmo
-# 3d6hNK0wCTSLnWHYeNiGzoNmpvYzysK33w30zxe2Ag/cb86it0aMECyv/bqr3qQL
-# g+ZRwDfP2zrPbGriylzX2ywQqd3EfQAWSIE4bUHgLHKumhe9m6qsDfGAel0ZeZj3
-# h0RGvtEWFJ4DtRGjiiKM49aNfkuEbCi+GyLWStPzF4EVX++7om1Z3XIQDH/ED/M3
-# bYSVwDTTYV2GpWjKaK7Ngm7EKrcY5WvAx6+OXoNxTdHaNZLfRrekTyKc6/l70Xex
-# p2vlLtWFJu5D2sFvE1LGZ0YUbpw6qTVJsi0V3wMbdYUIDNlKjBjOxco33zfCNEXB
-# z5VYis59+PDHtylefOJQ1i8oLE3OwQBHqlvZPNl+LlvPqE4BNcjjdCzPpPT6wLCE
-# FKGckA+1zo1dLwM8Xz/5b+Hc21LTCBPFNpO1EV1LlgvR2yDc3vHYxkD22hUhMiRi
-# NiHBs/84XGL3i4xWB7I4LTpu3ER9DKC0XZ9kWONRTOqd0H2YUpXdA4ZrktLtBO5M
-# E08tJDOJ7H09np7AFjEo/DobQJiXAKc0EXzsSYpARggT/BODl8VY1MKql+C/wy2u
-# FQ+E8bZL+5MBXKncK0RjoXuOnhtjkWXQCoPph3JI
+# v7cUATJPMATjUAweNppkmRxDRgSXqKeHznVTCNLVLnwwDQYJKoZIhvcNAQEBBQAE
+# ggIAWBUfZeHCGrqCczi3LSPqs2aL4HWPoF18bLaTjS2yasU8Mmb47Z7TdtHshDAs
+# rSWUMgZicaP8IkFqwTOseYX/MaB2Lp0fj9ucgm4BPoUTknJUWXgpLYDMoXkhut8M
+# DirCxDn0BulzKD1QeNkBOmSUC2JyXq6dbEn3VVEMHlZxIn8MJSmew3oUUouiCHOz
+# E4ma7wVcAdA3/SE3Xz/eYE9UnpgfLrHf7nyTH/+R75txhbOnqUqMfuwjy7ELRe7T
+# js8oxIwLvaPhf9JlqJAhMjIQrjTSV5yvPT1crCmIGMtK8jbvM404U4m1Y4SgK6iC
+# Fc07qDO5A+AfrW1CIRa+N8rMW+AwjXFEmdaJ/C6YZJZeVAwf8kL9rK5T3n0eZu9A
+# 9GCzN3z8+ZfHg6A6+rMlkwuChdU4MZTarRHmIDENGgLTy0mTpdlrUr3AJ61cmNkn
+# cJCzLsPSbN5hXbsLT7jYIaNp2kJq4tnQvSfza+a2F0pNEaDxRackF+Qaxp96TNn4
+# 6I/2mWAAi2KlCDHBgUKUAQm1ZZMf/3wCsd1hKQJpl4DQ1k2jeJnCOwvnIbaxdwCk
+# Y0OsOcbmzY5Yg2iL8s8EtxargHgTuLBa/f2/0MXNwO1VXWtdYeBebLLuTGDrzwxL
+# 9PKmGVyu7UwNOqyTO6Uub9nsX0b7MaQ0p/9JAr9LlJKvyxKhghn8MIIZ+AYKKwYB
+# BAGCNwMDATGCGegwghnkBgkqhkiG9w0BBwKgghnVMIIZ0QIBAzEPMA0GCWCGSAFl
+# AwQCAgUAMIIBBwYLKoZIhvcNAQkQAQSggfcEgfQwgfECAQEGCisGAQQBsjECAQEw
+# QTANBglghkgBZQMEAgIFAAQw7FiHV8c0WzqF58Wwnp4fJg9hk0qnHCSl+jVKMSvw
+# pr0fQ31a97v6z25j2re49GU2AhQ2PwkUJTr1pchHQWzF6y/j5TsrlRgPMjAyNjEy
+# MjExNDIyNTJaoHakdDByMQswCQYDVQQGEwJHQjEXMBUGA1UECBMOR3JlYXRlciBM
+# b25kb24xGDAWBgNVBAoTD1NlY3RpZ28gTGltaXRlZDEwMC4GA1UEAxMnU2VjdGln
+# byBQdWJsaWMgVGltZSBTdGFtcGluZyBTaWduZXIgUjM3oIIUFzCCBuIwggTKoAMC
+# AQICEQDnTvJVsFBP+tum3/f8i6MVMA0GCSqGSIb3DQEBDAUAMFUxCzAJBgNVBAYT
+# AkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxLDAqBgNVBAMTI1NlY3RpZ28g
+# UHVibGljIFRpbWUgU3RhbXBpbmcgQ0EgUjQxMB4XDTI2MDMyNTAwMDAwMFoXDTM3
+# MDYyNDIzNTk1OVowcjELMAkGA1UEBhMCR0IxFzAVBgNVBAgTDkdyZWF0ZXIgTG9u
+# ZG9uMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxMDAuBgNVBAMTJ1NlY3RpZ28g
+# UHVibGljIFRpbWUgU3RhbXBpbmcgU2lnbmVyIFIzNzCCAiIwDQYJKoZIhvcNAQEB
+# BQADggIPADCCAgoCggIBALL/w21L3FDZRS0FEXfZuPtUrefibnRSqOT/NNyJLOJh
+# XjQfUspqHT+gSSVgbjYThUI/cO+wFQHoOakKQNnSMKdkE8gR69ofXlkk5DAVY/Zl
+# evliOUmlvrw2Vuz4SU28rHfb/Vgd17eqpRIvJuO6XE8vPpPzn4c4iorszUF6nwuy
+# nKEQ/+rqfDmQbFNKsa+5+Z4f4kXwKdUFxUwUDjQWUhiHRwMlUWGF9N91aAvL+9a4
+# sxCgqR/ez8W8HJ/XqvSu1vIeb+J6bDFKKgkv3PJkMMpQ0BsdeXR2FejZXFRXY1w9
+# dZe6gqyMv7px+TpWbYMefECUV0WxoEMgXUk6RKcLo94uUHOdmfZu4Xe8ghglyro3
+# /N4VEKTj8dcPPvOBGxFEx1QH6uHKTkWhloGPDScurcZnd8KUtTHl6zmlQDHM04Mw
+# GfsmQViKnYEAYE8RHl5XRE6GTq0ZMb59SIyJX6+CODVic/kW+dhbIS1Z5AP8HaGn
+# e/PRG+12QzSneKDJp3Ot+k4GrmmlWT9iy6FNCQ/32K+d4cAZ+Ll7uWbEn6Z6gE+t
+# Eu7MyZvzWvPNsRKMkcyyflFW1zpRyzutwypALXc9Qg7sFsYERNXa58KZXqU9Onc/
+# tck6+adQJFM9tW8xOnE//P5I4eDj84IGGKqzgUD37ihC+WST3DfY0YBKWL0Zaubn
+# AgMBAAGjggGOMIIBijAfBgNVHSMEGDAWgBQ6dKUMZ8ZCUML9tfzHuyk0gvR6uTAd
+# BgNVHQ4EFgQUYRDpehKvUcSF1PLPpHQPUM0gr/gwDgYDVR0PAQH/BAQDAgbAMAwG
+# A1UdEwEB/wQCMAAwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwSgYDVR0gBEMwQTAI
+# BgZngQwBBAIwNQYMKwYBBAGyMQECAQMIMCUwIwYIKwYBBQUHAgEWF2h0dHBzOi8v
+# c2VjdGlnby5jb20vQ1BTMEoGA1UdHwRDMEEwP6A9oDuGOWh0dHA6Ly9jcmwuc2Vj
+# dGlnby5jb20vU2VjdGlnb1B1YmxpY1RpbWVTdGFtcGluZ0NBUjQxLmNybDB6Bggr
+# BgEFBQcBAQRuMGwwRQYIKwYBBQUHMAKGOWh0dHA6Ly9jcnQuc2VjdGlnby5jb20v
+# U2VjdGlnb1B1YmxpY1RpbWVTdGFtcGluZ0NBUjQxLmNydDAjBggrBgEFBQcwAYYX
+# aHR0cDovL29jc3Auc2VjdGlnby5jb20wDQYJKoZIhvcNAQEMBQADggIBAAPqPY3R
+# rM36GXqTpsoHn9TpW5I6z3dkFvc9zPL1W0Egq7j3jtnkbAvRoWeAjGX4ZK4sWsmA
+# +u4EJG8okQmybuS/4tDUI5UIQb21n4hG2vihxShrneWB0VoQ2VLQ3jCCRmRtAQ+/
+# 7H7WVKNiH5Pgl4v2ZTOdPsStzpKnl1YuRrmww/+bcZmLqgk909ywIpZqAfubYfbE
+# MYjIckLk90f2mG+L8qaGSS2JJVM02pV5XltZ1fbOFETpRN/PQhwygIv33qUUjJ1f
+# E4ITgw0McMzRqziWdOJP8ocxxw7qXxz1OdRWCalyL1qvUgAFnZTVdSRiMYZKf0wL
+# cQcM/1Xf1W4FW9nff8ERX8RZJGt/TtPuMWmUpf6BCv9Q6o8YyUTtknvZRpSQ0nLt
+# tWXdtwsrN2mMgfMuR//gxVrVXvDzCoK/lbiA6dEZOW53lQwBFtEzwE/FH8Jdhegy
+# Yg4PymZOTZrGBEvgsbxe25yEhJ0IdGa1pwCYsarldJhJVMdNcAOU7jyIMqHcczav
+# 3wtIXp/SwbXZ3xX0mfsLfANSJ47G4qPgx1atb6GIlTaQXzu/p4fTQeAIUVzZXT4K
+# 984IyfuO7NLjWMtog1wGUpZD98pv+4Mt9Y5bvfPUjaUVjtePy1DVdi0rl5ESNYi0
+# zyOmXVxtA5zzxu1H7RdLZOZugT/XjX69rY9bMIIGpzCCBI+gAwIBAgIRAJCsCHIg
+# /cWnxGtcxw33PQYwDQYJKoZIhvcNAQEMBQAwVzELMAkGA1UEBhMCR0IxGDAWBgNV
+# BAoTD1NlY3RpZ28gTGltaXRlZDEuMCwGA1UEAxMlU2VjdGlnbyBQdWJsaWMgVGlt
+# ZSBTdGFtcGluZyBSb290IFI0NjAeFw0yNjAzMjUwMDAwMDBaFw00MTAzMjQyMzU5
+# NTlaMFUxCzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0ZWQxLDAq
+# BgNVBAMTI1NlY3RpZ28gUHVibGljIFRpbWUgU3RhbXBpbmcgQ0EgUjQxMIICIjAN
+# BgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAruRKogGtghxi+WYtW5oDzPDVF8GG
+# SfgbUKh6bONxi0wvrI1S8qbAYfvLr/ky5ILVRg//70pgNKq8xC3/WEQodjEwAP2h
+# mkGShoNAUQps4kd6Wwp74Fo7RlwQ1Mp949ytpWQDvCsYBbZccDmBAJC/ggqiuL/c
+# 805fGcMw6TzIgyBWuUx5PGp9YnheSNPXFzaz0MPtREdZYk4WhtM+hazqasMWVpj0
+# WUAcNhN9vO/FAdWy9Gafdb7lmYLDKTTYjwqAY9P9RfixPPjUaJH6mnBSNBdrX7a0
+# Qdlux0ApS0fc48RW1m+W3tq3HiHzch1FHyhiLzCNjc6MUpcV5xalBvPOw/FtQo/A
+# xaJOvPCSsVrx0f/WkMpEm3fvVbrY9+oo9rIKv9ducE6VGfwIAtKYedG0bO4Ba1Mm
+# lxPcErDqjLwggvrBJu73fwXpkhtE0hzV0psgm2vhQs3pHll9N00SHBdy2qndEcNu
+# Dh+46XouM2hoXCO533YQQOHPEUnMTWOo3hyxx5kjDE5PVqp+x+HS4VAT+WBMG4Gz
+# eLr9YvZbU5x5YvLdcR1dErV/QRYK55rp019fZFF2NR+TkSW0WcmQ3b5taGcrXg49
+# EpzKM6/mEpnSJXg1E13X6GO29rWs/LNvkGzsS8XGoRCGBls6ruofeebSsHADR3Ge
+# IE5gIU927bjokLECAwEAAaOCAW4wggFqMB8GA1UdIwQYMBaAFPZ3at0//QET/xah
+# bIICL9AKPRQlMB0GA1UdDgQWBBQ6dKUMZ8ZCUML9tfzHuyk0gvR6uTAOBgNVHQ8B
+# Af8EBAMCAYYwEgYDVR0TAQH/BAgwBgEB/wIBADATBgNVHSUEDDAKBggrBgEFBQcD
+# CDAjBgNVHSAEHDAaMAgGBmeBDAEEAjAOBgwrBgEEAbIxAQIBAwgwTAYDVR0fBEUw
+# QzBBoD+gPYY7aHR0cDovL2NybC5zZWN0aWdvLmNvbS9TZWN0aWdvUHVibGljVGlt
+# ZVN0YW1waW5nUm9vdFI0Ni5jcmwwfAYIKwYBBQUHAQEEcDBuMEcGCCsGAQUFBzAC
+# hjtodHRwOi8vY3J0LnNlY3RpZ28uY29tL1NlY3RpZ29QdWJsaWNUaW1lU3RhbXBp
+# bmdSb290UjQ2LnA3YzAjBggrBgEFBQcwAYYXaHR0cDovL29jc3Auc2VjdGlnby5j
+# b20wDQYJKoZIhvcNAQEMBQADggIBADLeUkdm8Z4DZvjfKHOhqu+hsdXNt+X5F+48
+# PB6PTAJCRgA3qxxO3YbAV7baps4K/+2WWoWUspBkT4T2NXK49NvJAfCsztHSgtqk
+# AQMLX4KjCypJF/+m2Ktrk993g+gcgKdv1yg9C3JmYdJCnnL0ga+pZ/Wo1+rtXZ8d
+# nwO8RCstTN6gYX0ElFi7Y7NpxbdBC1S6bc05V/SA9HC/ojj33W6GdwnpU/iVylSk
+# dkoHtHeGIhQLT2ZH0qPM9Wdce8v2fZsDCJQQJ8rll7OGLDbsXa2CLf0MRN9Twzif
+# Q3rEuAXOx/TkzkZRFfwL34hf1XqSmaYq2tTMy2LgsPrqC2Z/6ZKb3fgrzU0vphB4
+# wSTWulitY/KlxbvoyKvrBvUCCx4sgeqf8aR65CbvM5MN/d/lahfXipU2NlY0cXcn
+# GS61XpmeGKd8It92/lufApZR9x6o5qMJWe0jq4JsfGMGDpIKx7FzkB8gaejuBUW/
+# CJ9Phc40+xJRonvVewn4S9yJVRWeM47irGbR9YlN3xruM/yZzhk+rAm9AW06nv7o
+# b6RQkAXR+cTxiAPy620FF41NrViYB4UyKpzfx7x8jh4ubTOMz954YIdqyeiqqtsb
+# BwXjWLP0dfMUPA3iIPnPdBKGnodGJTdSlPAMmKJdyvTPqmOXs/LMnf+2Za0Z6FXs
+# IB9z9aXLMIIGgjCCBGqgAwIBAgIQNsKwvXwbOuejs902y8l1aDANBgkqhkiG9w0B
+# AQwFADCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNV
+# BAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsx
+# LjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkw
+# HhcNMjEwMzIyMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjBXMQswCQYDVQQGEwJHQjEY
+# MBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMS4wLAYDVQQDEyVTZWN0aWdvIFB1Ymxp
+# YyBUaW1lIFN0YW1waW5nIFJvb3QgUjQ2MIICIjANBgkqhkiG9w0BAQEFAAOCAg8A
+# MIICCgKCAgEAiJ3YuUVnnR3d6LkmgZpUVMB8SQWbzFoVD9mUEES0QUCBdxSZqdTk
+# dizICFNeINCSJS+lV1ipnW5ihkQyC0cRLWXUJzodqpnMRs46npiJPHrfLBOifjfh
+# pdXJ2aHHsPHggGsCi7uE0awqKggE/LkYw3sqaBia67h/3awoqNvGqiFRJ+OTWYmU
+# CO2GAXsePHi+/JUNAax3kpqstbl3vcTdOGhtKShvZIvjwulRH87rbukNyHGWX5tN
+# K/WABKf+Gnoi4cmisS7oSimgHUI0Wn/4elNd40BFdSZ1EwpuddZ+Wr7+Dfo0lcHf
+# lm/FDDrOJ3rWqauUP8hsokDoI7D/yUVI9DAE/WK3Jl3C4LKwIpn1mNzMyptRwsXK
+# rop06m7NUNHdlTDEMovXAIDGAvYynPt5lutv8lZeI5w3MOlCybAZDpK3Dy1MKo+6
+# aEtE9vtiTMzz/o2dYfdP0KWZwZIXbYsTIlg1YIetCpi5s14qiXOpRsKqFKqav9R1
+# R5vj3NgevsAsvxsAnI8Oa5s2oy25qhsoBIGo/zi6GpxFj+mOdh35Xn91y72J4RGO
+# JEoqzEIbW3q0b2iPuWLA911cRxgY5SJYubvjay3nSMbBPPFsyl6mY4/WYucmyS9l
+# o3l7jk27MAe145GWxK4O3m3gEFEIkv7kRmefDR7Oe2T1HxAnICQvr9sCAwEAAaOC
+# ARYwggESMB8GA1UdIwQYMBaAFFN5v1qqK0rPVIDh2JvAnfKyA2bLMB0GA1UdDgQW
+# BBT2d2rdP/0BE/8WoWyCAi/QCj0UJTAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/
+# BAUwAwEB/zATBgNVHSUEDDAKBggrBgEFBQcDCDARBgNVHSAECjAIMAYGBFUdIAAw
+# UAYDVR0fBEkwRzBFoEOgQYY/aHR0cDovL2NybC51c2VydHJ1c3QuY29tL1VTRVJU
+# cnVzdFJTQUNlcnRpZmljYXRpb25BdXRob3JpdHkuY3JsMDUGCCsGAQUFBwEBBCkw
+# JzAlBggrBgEFBQcwAYYZaHR0cDovL29jc3AudXNlcnRydXN0LmNvbTANBgkqhkiG
+# 9w0BAQwFAAOCAgEADr5lQe1oRLjlocXUEYfktzsljOt+2sgXke3Y8UPEooU5y39r
+# AARaAdAxUeiX1ktLJ3+lgxtoLQhn5cFb3GF2SSZRX8ptQ6IvuD3wz/LNHKpQ5nX8
+# hjsDLRhsyeIiJsms9yAWnvdYOdEMq1W61KE9JlBkB20XBee6JaXx4UBErc+YuoSb
+# 1SxVf7nkNtUjPfcxuFtrQdRMRi/fInV/AobE8Gw/8yBMQKKaHt5eia8ybT8Y/Ffa
+# 6HAJyz9gvEOcF1VWXG8OMeM7Vy7Bs6mSIkYeYtddU1ux1dQLbEGur18ut97wgGwD
+# iGinCwKPyFO7ApcmVJOtlw9FVJxw/mL1TbyBns4zOgkaXFnnfzg4qbSvnrwyj1Ni
+# urMp4pmAWjR+Pb/SIduPnmFzbSN/G8reZCL4fvGlvPFk4Uab/JVCSmj59+/mB2Gn
+# 6G/UYOy8k60mKcmaAZsEVkhOFuoj4we8CYyaR9vd9PGZKSinaZIkvVjbH/3nlLb0
+# a7SBIkiRzfPfS9T+JesylbHa1LtRV9U/7m0q7Ma2CQ/t392ioOssXW7oKLdOmMBl
+# 14suVFBmbzrt5V5cQPnwtd3UOTpS9oCG+ZZheiIvPgkDmA8FzPsnfXW5qHELB43E
+# T7HHFHeRPRYrMBKjkb8/IN7Po0d0hQoF4TeMM+zYAJzoKQnVKOLg8pZVPT8xggST
+# MIIEjwIBATBqMFUxCzAJBgNVBAYTAkdCMRgwFgYDVQQKEw9TZWN0aWdvIExpbWl0
+# ZWQxLDAqBgNVBAMTI1NlY3RpZ28gUHVibGljIFRpbWUgU3RhbXBpbmcgQ0EgUjQx
+# AhEA507yVbBQT/rbpt/3/IujFTANBglghkgBZQMEAgIFAKCCAfowGgYJKoZIhvcN
+# AQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjEyMjExNDIyNTJa
+# MD8GCSqGSIb3DQEJBDEyBDCnlNBCLYqbV7oorcSDJ1oryZUBLmhbyoIZ2ScjT2c5
+# cF7Zuz8k3hAnL8NJTpfPAMAwggF7BgsqhkiG9w0BCRACDDGCAWowggFmMIIBYjAW
+# BBTpeBipKNoVCp/hv5zMequ5oA7urDCBiAQUZcMoaW99TlAs/QPHwgaXGMr7908w
+# cDBbpFkwVzELMAkGA1UEBhMCR0IxGDAWBgNVBAoTD1NlY3RpZ28gTGltaXRlZDEu
+# MCwGA1UEAxMlU2VjdGlnbyBQdWJsaWMgVGltZSBTdGFtcGluZyBSb290IFI0NgIR
+# AJCsCHIg/cWnxGtcxw33PQYwgbwEFIU9Yy2TgoJhfNCQNcSR3pLBQtrHMIGjMIGO
+# pIGLMIGIMQswCQYDVQQGEwJVUzETMBEGA1UECBMKTmV3IEplcnNleTEUMBIGA1UE
+# BxMLSmVyc2V5IENpdHkxHjAcBgNVBAoTFVRoZSBVU0VSVFJVU1QgTmV0d29yazEu
+# MCwGA1UEAxMlVVNFUlRydXN0IFJTQSBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eQIQ
+# NsKwvXwbOuejs902y8l1aDANBgkqhkiG9w0BAQEFAASCAgCZMcxxehXira7p24C0
+# mzm8L3QyBpF8CjSBMrZKoWxmEAyz9SXg+IV5EpC1KuCwVUJ1uOg0R3LywewSe1S9
+# BH7O0xzQ+b7GwbRxrrFR+fHcFt2jOFmS5djkqVPujWsk/GtGfX77yXu0j3yktaNb
+# 58bwo+846LMrx2F3mm5XM5w8XHYqqKaz44D/wtooRkf8aXPJCtdi1YpEedppCpmG
+# AbOYt8mgEi/4V+LTVZt5fFo2T0hpi7dksDFBB8ZfBPBNrNRcqpEkqlS9crA6MKfZ
+# amFnoUotmmV/3z6LKbMkymNvg3a3YuoBhz7Svedc1MsX/bcVilcTdXrIwzspygAg
+# F8V0oI0z+v7SaeeLqvxUzgLER5HnxcfaAupRnMtDER/JlCk+hym5Dj43WIGBDNwF
+# cJ+CJh2MYANHJiqNgcAg5xQs31mw5cKi8zPaC0nX2PSAKeeWl9cfcomGGu9RD7fM
+# jtHZqoztGxwcxdcK//CyhWqkCX8IVFt+FxLdXTFL6l5f4Iq0ng0YD4gyxHjmo07i
+# p2fUeSsK5lsj6jAdrmIWbrUa5q+NfMbHRmiYzqMDI+ixhXNJ1dkxt8CMXiw0bD0H
+# vS8bIKRrNUo4dijTUvpmt4+vUDHZdPKDJqup50TMFkTgHTrf9XaY2oG22VWLE771
+# kJ+T58xjyQEptJQIhwDYPSKuag==
 # SIG # End signature block
